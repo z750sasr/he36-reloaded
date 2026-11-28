@@ -1,0 +1,30 @@
+# build trees
+/build/
+/build-*/
+/build-tests/
+/artifacts/
+/out/
+/backup/
+
+# tool output
+*.o
+*.obj
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.exe
+*.pdb
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+
+# python
+__pycache__/
+*.pyc

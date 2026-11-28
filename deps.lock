@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "description": "Pinned inputs for a reproducible HE36 build. Updated by hand (deliberately).",
+  "toolchain": {
+    "name": "xpack-riscv-none-elf-gcc",
+    "version": "15.2.0-1",
+    "target": "riscv-none-elf",
+    "bin": "C:/tools/riscv/xpack-riscv-none-elf-gcc-15.2.0-1/bin",
+    "override_env": "RISCV_TOOLCHAIN_BIN",
+    "arch": "rv32imafc",
+    "abi": "ilp32f",
+    "license": "GPL-3.0-or-later (GCC) with xPack packaging; see docs/LICENSES.md"
+  },
+  "host": {
+    "python": "3.14.7",
+    "cmake": "4.4.5 (python -m cmake)",
+    "ninja": "1.13.2 (pip wheel, ninja.exe next to python)",
+    "ziglang": "0.17.1 (python -m ziglang cc, host test compiler)"
+  },
+  "third_party": [
+    {
+      "name": "libhmk",
+      "role": "keyboard firmware foundation (sensors, HID, lighting, profiles)",
+      "url": "https://github.com/peppapighs/libhmk",
+      "commit": "1d2b2e2101fa4509700a24152d33335ddfda8240",
+      "license": "GPL-3.0",
+      "state": "built from the pinned checkout with external/libhmk.patch applied",
+      "used_from_phase": 3
+    },
+    {
+      "name": "ch32v307 SDK (WCH EVT)",
+      "role": "register/startup reference only; header facts cross-checked",
+      "url": "https://github.com/openwch/ch32v307",
+      "commit": "8b3699d9e4eafc3102e382b74266a1165a2bb584",
+      "license": "per-file WCH notices, no repository licence file",
+      "state": "reference only, no file copied into this tree",
+      "used_from_phase": 0
+    },
+    {
+      "name": "TinyUSB",
+      "role": "USB device stack (HS, dcd_ch32_usbhs)",
+      "url": "https://github.com/hathach/tinyusb",
+      "commit": "3af1bec1a9161ee8dec29487831f7ac7ade9e189",
+      "tag": "0.20.0",
+      "license": "MIT",
+      "state": "linked from the pinned upstream checkout",
+      "used_from_phase": 4
+    }
+  ]
+}
