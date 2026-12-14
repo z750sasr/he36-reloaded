@@ -49,7 +49,12 @@ static void test_dma_disable(he36_dma_channel_regs_t *ch)
 
 uint32_t SystemCoreClock = 144000000u;
 static uint32_t now;
-uint64_t he36_micros(void) { return now; }
+static unsigned clock_reads;
+uint64_t he36_micros(void)
+{
+    ++clock_reads;
+    return now;
+}
 
 static void poll(uint32_t flags)
 {
@@ -301,6 +306,27 @@ static void fixture(void)
     he36_led_fill(red);
 }
 
+static void idle_poll(void)
+{
+    static void (*const request[])(void) = {he36_led_show_keys, he36_led_show_bar};
+    for (unsigned zone = HE36_LED_KEYS; zone <= HE36_LED_BAR; ++zone) {
+        fixture();
+        polls(10); /* Release the initial latch without requesting output. */
+        for (unsigned idle = HE36_LED_KEYS; idle <= HE36_LED_BAR; ++idle) {
+            assert(s_state[idle].phase == LED_IDLE && !s_state[idle].pending);
+        }
+        const unsigned before = clock_reads;
+        poll(0);
+        assert(clock_reads == before);
+
+        request[zone]();
+        assert(s_state[zone].pending);
+        poll(0);
+        assert(clock_reads > before);
+        assert(!s_state[zone].pending && s_state[zone].phase == LED_ENCODING);
+    }
+}
+
 static void deadlines(void)
 {
     fixture();
@@ -454,6 +480,7 @@ int main(void)
 {
     fixture();
     test_brightness();
+    idle_poll();
     deadlines();
     persistent_fault();
     channel_isolation();

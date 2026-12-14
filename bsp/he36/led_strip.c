@@ -575,6 +575,11 @@ void he36_led_recovery_status(unsigned zone, uint32_t words[15])
 void he36_led_poll(void)
 {
     if (!s_ready) { return; }
+    if (s_state[HE36_LED_KEYS].phase == LED_IDLE &&
+        !s_state[HE36_LED_KEYS].pending &&
+        s_state[HE36_LED_BAR].phase == LED_IDLE &&
+        !s_state[HE36_LED_BAR].pending)
+        return;
     uint32_t const now = (uint32_t)he36_micros();
     for (unsigned z = 0u; z < 2u; z++) {
         led_state_t *s = &s_state[z];
