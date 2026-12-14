@@ -54,6 +54,15 @@ void he36_cal_tick(uint32_t now);
 uint8_t he36_cal_distance(unsigned key, uint16_t filtered);
 bool he36_cal_sample(unsigned key, uint16_t raw, uint16_t logical,
                      uint16_t filtered, bool active);
+typedef struct {
+    uint16_t rest;
+    uint16_t bottom;
+    uint8_t distance;
+    bool armed;
+} he36_cal_input_t;
+
+he36_cal_input_t he36_cal_input(unsigned key, uint16_t raw, uint16_t logical,
+                                uint16_t filtered, bool active);
 he36_cal_record_t he36_cal_record(unsigned key);
 bool he36_cal_guided(void);
 he36_cal_progress_t he36_cal_progress(unsigned key);

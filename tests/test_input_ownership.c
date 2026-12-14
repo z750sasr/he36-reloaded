@@ -540,7 +540,9 @@ static void test_gamepad_analog(void)
     profile->gamepad_buttons[3] = GP_BUTTON_LS_UP;
     const uint8_t curve[4][2] = {{12, 0}, {72, 172}, {181, 138}, {228, 219}};
     memcpy(options->analog_curve, curve, sizeof(curve));
-    for (unsigned mode = 0; mode < 4; ++mode) {
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        const uint8_t linear[4][2] = {{0, 0}, {85, 85}, {170, 170}, {255, 255}};
+        memcpy(options->analog_curve, mode == 4 ? linear : curve, sizeof(curve));
         options->square_joystick = mode & 1u;
         options->snappy_joystick = mode & 2u;
         for (unsigned x = 0; x <= 255; ++x) {
@@ -556,6 +558,9 @@ static void test_gamepad_analog(void)
             }
         }
     }
+    memcpy(options->analog_curve, curve, sizeof(curve));
+    options->snappy_joystick = true;
+    options->square_joystick = true;
 
     analog_scan(80, 80, 0, 0);
     assert(gamepad.joysticks[0] < 0); /* Snappy ties retain the negative direction. */
@@ -595,7 +600,7 @@ static void test_gamepad_analog(void)
     connected = true;
     xinput_task();
     assert(gamepad_packets == before_resume + 1u && gamepad.joysticks[0]);
-    puts("XInput 262144 vectors, coalescing, retry and resume checks passed");
+    puts("XInput 327680 vectors, coalescing, retry and resume checks passed");
 }
 
 int main(void)

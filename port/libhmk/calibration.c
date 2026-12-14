@@ -367,12 +367,9 @@ static void guided_observe(unsigned key, uint16_t adc)
     }
 }
 
-bool he36_cal_sample(unsigned key, uint16_t raw, uint16_t logical, uint16_t filtered,
-                     bool active)
+static bool sample_key(unsigned key, cal_runtime_t *r, uint16_t raw, uint16_t logical,
+                       uint16_t filtered, bool active)
 {
-    if (key >= HE36_CAL_KEYS || raw > HE36_CAL_ADC_MAX || logical > HE36_CAL_ADC_MAX)
-        return false;
-    cal_runtime_t *r = &runtime[key];
     const bool fresh_start = !r->seen || now - r->seen_at > SAMPLE_GAP_MS;
     r->seen = true;
     r->seen_at = now;
@@ -431,6 +428,32 @@ bool he36_cal_sample(unsigned key, uint16_t raw, uint16_t logical, uint16_t filt
         }
     }
     return input_ready(r, live.keys[key]);
+}
+
+bool he36_cal_sample(unsigned key, uint16_t raw, uint16_t logical, uint16_t filtered,
+                     bool active)
+{
+    if (key >= HE36_CAL_KEYS || raw > HE36_CAL_ADC_MAX || logical > HE36_CAL_ADC_MAX)
+        return false;
+    return sample_key(key, &runtime[key], raw, logical, filtered, active);
+}
+
+he36_cal_input_t he36_cal_input(unsigned key, uint16_t raw, uint16_t logical,
+                                uint16_t filtered, bool active)
+{
+    if (key >= HE36_CAL_KEYS)
+        return (he36_cal_input_t){0};
+    cal_runtime_t *r = &runtime[key];
+    const bool armed = raw <= HE36_CAL_ADC_MAX && logical <= HE36_CAL_ADC_MAX &&
+        sample_key(key, r, raw, logical, filtered, active);
+    /* Sample learning can replace a record and its gain. Read both afterward. */
+    const he36_cal_record_t record = live.keys[key];
+    return (he36_cal_input_t){
+        .rest = record.rest,
+        .bottom = record.bottom,
+        .distance = armed ? distance_lut[he36_cal_normalize(filtered, record, r->gain)] : 0u,
+        .armed = armed,
+    };
 }
 
 bool he36_cal_guided(void) { return guided; }

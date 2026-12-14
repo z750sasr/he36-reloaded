@@ -2204,7 +2204,7 @@ index fc6dd21..6394d3b 100644
 +}
 +#endif
 diff --git a/src/layout.c b/src/layout.c
-index fc7c1e3..5989c0d 100644
+index fc7c1e3..6eebab8 100644
 --- a/src/layout.c
 +++ b/src/layout.c
 @@ -14,6 +14,9 @@
@@ -2307,7 +2307,7 @@ index fc7c1e3..5989c0d 100644
  
  void layout_load_advanced_keys(void) {
    advanced_key_init();
-@@ -134,41 +166,75 @@ void layout_task(void) {
+@@ -134,34 +166,72 @@ void layout_task(void) {
    static advanced_key_event_t ak_event = {0};
    static uint32_t last_ak_tick = 0;
  
@@ -2356,28 +2356,37 @@ index fc7c1e3..5989c0d 100644
 -      // subsequent key processing may be skipped due to the gamepad options.
 -      if (CURRENT_PROFILE.gamepad_buttons[i] != GP_BUTTON_NONE) {
 -        xinput_process(i);
-+    if (bitmap_get(wait_for_rest, i)) {
-+      if (k->is_pressed || k->distance > INPUT_REARM_DISTANCE)
-+        continue;
-+      bitmap_set(wait_for_rest, i, false);
-+    }
- 
+-
 -        if (CURRENT_PROFILE.gamepad_options.gamepad_override)
 -          // If the key is mapped to a gamepad button, and the gamepad override
 -          // is enabled, we skip the key processing.
 -          continue;
 -      }
+-
+-      if (!CURRENT_PROFILE.gamepad_options.keyboard_enabled)
+-        // If the keyboard is disabled for this profile, we skip the key
+-        // processing.
++    if (bitmap_get(wait_for_rest, i)) {
++      if (k->is_pressed || k->distance > INPUT_REARM_DISTANCE)
+         continue;
++      bitmap_set(wait_for_rest, i, false);
+     }
+ 
+-    if ((current_layer == 0) & bitmap_get(key_disabled, i))
+-      // Only keys in layer 0 can be disabled.
 +    const bool last_key_press = bitmap_get(key_press_states, i);
 +    const bool release_event = last_key_press && !k->is_pressed;
 +    if (gamepad_enabled)
 +      xinput_process(i, gamepad_layer);
- 
--      if (!CURRENT_PROFILE.gamepad_options.keyboard_enabled)
--        // If the keyboard is disabled for this profile, we skip the key
--        // processing.
++
 +    /* Track even a suppressed press so changing layer or options cannot
 +     * turn an already-held switch into a new keyboard press. */
-+    bitmap_set(key_press_states, i, k->is_pressed);
++    if (last_key_press != k->is_pressed) {
++      bitmap_set(key_press_states, i, k->is_pressed);
++    } else if ((!k->is_pressed || !active_advanced_keys[i]) &&
++               requested_profile == UINT8_MAX) {
+       continue;
++    }
 +    if (!last_key_press && k->is_pressed) {
 +      if (gamepad_layer &&
 +          ((!profile->gamepad_options.keyboard_enabled) ||
@@ -2385,16 +2394,12 @@ index fc7c1e3..5989c0d 100644
 +            profile->gamepad_buttons[i] != GP_BUTTON_NONE)))
 +        continue;
 +      if (current_layer == 0 && bitmap_get(key_disabled, i))
-         continue;
-     }
++        continue;
++    }
  
--    if ((current_layer == 0) & bitmap_get(key_disabled, i))
--      // Only keys in layer 0 can be disabled.
--      continue;
--
      if (k->is_pressed & !last_key_press) {
        // Key press event
-       const uint8_t keycode = layout_get_keycode(current_layer, i);
+@@ -169,6 +239,7 @@ void layout_task(void) {
        const uint8_t ak_index = advanced_key_indices[current_layer][i];
  
        if (ak_index) {
@@ -2402,7 +2407,7 @@ index fc7c1e3..5989c0d 100644
          active_advanced_keys[i] = ak_index;
          ak_event = (advanced_key_event_t){
              .type = AK_EVENT_TYPE_PRESS,
-@@ -182,13 +248,17 @@ void layout_task(void) {
+@@ -182,13 +253,17 @@ void layout_task(void) {
               AK_TYPE_TAP_HOLD);
        } else {
          active_keycodes[i] = keycode;
@@ -2421,7 +2426,7 @@ index fc7c1e3..5989c0d 100644
  
        if (ak_index) {
          active_advanced_keys[i] = 0;
-@@ -200,7 +270,9 @@ void layout_task(void) {
+@@ -200,7 +275,9 @@ void layout_task(void) {
          };
          advanced_key_process(&ak_event);
        } else {
@@ -2432,7 +2437,7 @@ index fc7c1e3..5989c0d 100644
          layout_unregister(i, keycode);
        }
      } else if (k->is_pressed) {
-@@ -218,12 +290,12 @@ void layout_task(void) {
+@@ -218,12 +295,12 @@ void layout_task(void) {
          advanced_key_process(&ak_event);
        }
      }
@@ -2449,7 +2454,7 @@ index fc7c1e3..5989c0d 100644
      // We only need to tick the advanced keys every 1ms, or when there is a
      // non-Tap-Hold key press event since these are the only cases that
      // the advanced keys might perform an action.
-@@ -231,13 +303,24 @@ void layout_task(void) {
+@@ -231,13 +308,24 @@ void layout_task(void) {
      last_ak_tick = timer_read();
    }
  
@@ -2479,7 +2484,7 @@ index fc7c1e3..5989c0d 100644
  }
  
  /**
-@@ -250,11 +333,14 @@ void layout_task(void) {
+@@ -250,11 +338,14 @@ void layout_task(void) {
   *
   * @return true if successful, false otherwise
   */
@@ -2496,7 +2501,7 @@ index fc7c1e3..5989c0d 100644
    bool status = EECONFIG_WRITE(current_profile, &profile);
    if (status && profile != 0)
      status = EECONFIG_WRITE(last_non_default_profile, &profile);
-@@ -263,22 +349,90 @@ static bool layout_set_profile(uint8_t profile) {
+@@ -263,22 +354,90 @@ static bool layout_set_profile(uint8_t profile) {
    return status;
  }
  
@@ -2590,7 +2595,7 @@ index fc7c1e3..5989c0d 100644
      break;
  
    case SP_KEY_LOCK:
-@@ -289,14 +443,19 @@ void layout_register(uint8_t key, uint8_t keycode) {
+@@ -289,14 +448,19 @@ void layout_register(uint8_t key, uint8_t keycode) {
      layout_layer_lock();
      break;
  
@@ -2615,7 +2620,7 @@ index fc7c1e3..5989c0d 100644
  
    case SP_BOOT:
      board_enter_bootloader();
-@@ -307,21 +466,17 @@ void layout_register(uint8_t key, uint8_t keycode) {
+@@ -307,21 +471,17 @@ void layout_register(uint8_t key, uint8_t keycode) {
    }
  }
  
@@ -2724,7 +2729,7 @@ index 16c07ba..5a4c1e4 100644
  
    return 0;
 diff --git a/src/matrix.c b/src/matrix.c
-index 6d4d823..269466a 100644
+index 6d4d823..37ce75b 100644
 --- a/src/matrix.c
 +++ b/src/matrix.c
 @@ -14,11 +14,34 @@
@@ -2834,7 +2839,7 @@ index 6d4d823..269466a 100644
      EECONFIG_WRITE(bottom_out_threshold, bottom_out_threshold);
    }
  
-@@ -92,17 +158,57 @@ void matrix_recalibrate(bool reset_bottom_out_threshold) {
+@@ -92,17 +158,56 @@ void matrix_recalibrate(bool reset_bottom_out_threshold) {
            matrix_bottom_out_value(i, key_matrix[i].adc_rest_value);
      }
    }
@@ -2863,15 +2868,14 @@ index 6d4d823..269466a 100644
 +    const uint16_t logical = matrix_analog_read(i);
 +    const uint16_t new_adc_filtered = logical <= 1u || logical >= ADC_MAX_VALUE - 1u
 +        ? key_matrix[i].adc_filtered : EMA(logical, key_matrix[i].adc_filtered);
-+    const bool armed = he36_cal_sample(i, ADC_MAX_VALUE - logical, logical, new_adc_filtered,
-+                                      key_matrix[i].is_pressed ||
-+                                      key_matrix[i].key_dir != KEY_DIR_INACTIVE);
-+    const he36_cal_record_t record = he36_cal_record(i);
++    const he36_cal_input_t sample = he36_cal_input(i, ADC_MAX_VALUE - logical,
++        logical, new_adc_filtered, key_matrix[i].is_pressed ||
++        key_matrix[i].key_dir != KEY_DIR_INACTIVE);
 +    key_matrix[i].adc_filtered = new_adc_filtered;
-+    key_matrix[i].adc_rest_value = record.rest;
-+    key_matrix[i].adc_bottom_out_value = record.bottom;
-+    key_matrix[i].distance = armed ? he36_cal_distance(i, new_adc_filtered) : 0u;
-+    if (!armed) {
++    key_matrix[i].adc_rest_value = sample.rest;
++    key_matrix[i].adc_bottom_out_value = sample.bottom;
++    key_matrix[i].distance = sample.distance;
++    if (!sample.armed) {
 +      key_matrix[i].key_dir = KEY_DIR_INACTIVE;
 +      key_matrix[i].is_pressed = false;
 +      key_matrix[i].extremum = 0;
@@ -2896,7 +2900,7 @@ index 6d4d823..269466a 100644
          key_matrix[i].adc_bottom_out_value + MATRIX_CALIBRATION_EPSILON)
        // Only update the bottom-out value if the new value is larger and the
        // difference is at least the calibration epsilon.
-@@ -111,6 +217,7 @@ void matrix_scan(void) {
+@@ -111,6 +216,7 @@ void matrix_scan(void) {
      key_matrix[i].distance =
          adc_to_distance(new_adc_filtered, key_matrix[i].adc_rest_value,
                          key_matrix[i].adc_bottom_out_value);
@@ -2904,7 +2908,7 @@ index 6d4d823..269466a 100644
  
      if (bitmap_get(rapid_trigger_disabled, i) | (actuation->rt_down == 0)) {
        key_matrix[i].key_dir = KEY_DIR_INACTIVE;
-@@ -169,9 +276,36 @@ void matrix_scan(void) {
+@@ -169,9 +275,36 @@ void matrix_scan(void) {
          break;
        }
      }
@@ -3064,10 +3068,14 @@ index d957daf..09f41ee 100644
  
    return desc_other_speed_config;
 diff --git a/src/xinput.c b/src/xinput.c
-index f4420e6..7fbba4c 100644
+index f4420e6..dd78328 100644
 --- a/src/xinput.c
 +++ b/src/xinput.c
-@@ -22,6 +22,9 @@
+@@ -18,10 +18,12 @@
+ #include "device/usbd_pvt.h"
+ #include "eeconfig.h"
+ #include "lib/bitmap.h"
+-#include "lib/usqrt.h"
  #include "matrix.h"
  #include "tusb.h"
  #include "usb_descriptors.h"
@@ -3077,7 +3085,35 @@ index f4420e6..7fbba4c 100644
  
  /**
   * @brief Convert square joystick coordinates to circular coordinates
-@@ -46,9 +49,8 @@ static uint8_t square_to_circular(uint8_t x, uint8_t y) {
+@@ -32,7 +34,26 @@
+  * @return X in circular coordinates
+  */
+ static uint8_t square_to_circular(uint8_t x, uint8_t y) {
+-  return (uint16_t)x * usqrt16(255 * 255 - (((uint16_t)y * y) >> 1)) / 255;
++  /* floor(sqrt(255*255 - floor(y*y/2))) for every 8-bit y. */
++  static const uint8_t factor[256] = {
++      255, 255, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
++      254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254,
++      253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 253, 252, 252,
++      252, 252, 252, 252, 252, 252, 252, 252, 251, 251, 251, 251, 251, 251, 251, 251,
++      250, 250, 250, 250, 250, 250, 250, 250, 249, 249, 249, 249, 249, 249, 248, 248,
++      248, 248, 248, 248, 247, 247, 247, 247, 247, 247, 246, 246, 246, 246, 246, 245,
++      245, 245, 245, 245, 245, 244, 244, 244, 244, 243, 243, 243, 243, 243, 242, 242,
++      242, 242, 241, 241, 241, 241, 240, 240, 240, 240, 239, 239, 239, 239, 238, 238,
++      238, 238, 237, 237, 237, 237, 236, 236, 236, 235, 235, 235, 235, 234, 234, 234,
++      233, 233, 233, 232, 232, 232, 231, 231, 231, 230, 230, 230, 229, 229, 229, 228,
++      228, 228, 227, 227, 227, 226, 226, 226, 225, 225, 224, 224, 224, 223, 223, 222,
++      222, 222, 221, 221, 220, 220, 220, 219, 219, 218, 218, 218, 217, 217, 216, 216,
++      215, 215, 214, 214, 214, 213, 213, 212, 212, 211, 211, 210, 210, 209, 209, 208,
++      208, 207, 207, 206, 206, 205, 205, 204, 204, 203, 203, 202, 202, 201, 200, 200,
++      199, 199, 198, 198, 197, 196, 196, 195, 195, 194, 194, 193, 192, 192, 191, 190,
++      190, 189, 189, 188, 187, 187, 186, 185, 185, 184, 183, 183, 182, 181, 181, 180,
++  };
++  return (uint16_t)x * factor[y] / 255;
+ }
+ 
+ /**
+@@ -46,9 +67,8 @@ static uint8_t square_to_circular(uint8_t x, uint8_t y) {
   *
   * @return Processed analog value
   */
@@ -3089,7 +3125,7 @@ index f4420e6..7fbba4c 100644
    *is_key_end_deadzone = (value > curve[3][0]);
    if (*is_key_end_deadzone)
      // Key end deadzone
-@@ -105,150 +107,167 @@ static uint8_t endpoint_out;
+@@ -105,150 +125,169 @@ static uint8_t endpoint_out;
  // We track key press states independently of the layout module in case
  // layout processing is disabled for some keys.
  static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
@@ -3110,33 +3146,22 @@ index f4420e6..7fbba4c 100644
  static xinput_report_t report = {.report_size = sizeof(xinput_report_t)};
  
 -void xinput_init(void) {}
--
--void xinput_process(uint8_t key) {
--  const key_state_t *k = &key_matrix[key];
--  const uint8_t keycode = CURRENT_PROFILE.gamepad_buttons[key];
--
--  if (keycode == GP_BUTTON_NONE)
--    return;
 +static xinput_report_t last_report;
 +/* The USBHS DCD retains the submitted buffer until DMA completes. */
 +CFG_TUSB_MEM_ALIGN static xinput_report_t transfer_report;
 +static bool report_sent;
  
--  switch (keycode) {
--  case GP_BUTTON_A ... GP_BUTTON_RB: {
--    const bool last_key_press = bitmap_get(key_press_states, key);
+-void xinput_process(uint8_t key) {
+-  const key_state_t *k = &key_matrix[key];
+-  const uint8_t keycode = CURRENT_PROFILE.gamepad_buttons[key];
 +void xinput_begin_scan(void) {
 +  scan_buttons = CURRENT_PROFILE.gamepad_buttons;
 +  report.buttons = 0;
 +  memset(analog_states, 0, sizeof(analog_states));
 +}
  
--    if (k->is_pressed & !last_key_press)
--      // Key press event
--      report.buttons |= keycode_to_bm[keycode];
--    else if (!k->is_pressed & last_key_press)
--      // Key release event
--      report.buttons &= ~keycode_to_bm[keycode];
+-  if (keycode == GP_BUTTON_NONE)
+-    return;
 +void xinput_clear_input(void) {
 +  memset(active_buttons, 0, sizeof(active_buttons));
 +  for (unsigned key = 0; key < NUM_KEYS; ++key)
@@ -3146,10 +3171,41 @@ index f4420e6..7fbba4c 100644
 +  xinput_begin_scan();
 +}
  
+-  switch (keycode) {
+-  case GP_BUTTON_A ... GP_BUTTON_RB: {
+-    const bool last_key_press = bitmap_get(key_press_states, key);
++void xinput_init(void) {
++  analog_cache_valid = false;
++  report_sent = false;
++}
+ 
+-    if (k->is_pressed & !last_key_press)
+-      // Key press event
+-      report.buttons |= keycode_to_bm[keycode];
+-    else if (!k->is_pressed & last_key_press)
+-      // Key release event
+-      report.buttons &= ~keycode_to_bm[keycode];
++void xinput_process(uint8_t key, bool gamepad_layer) {
++  const key_state_t *k = &key_matrix[key];
++  const uint8_t mapped = scan_buttons[key];
++  const bool was_pressed = bitmap_get(key_press_states, key);
++  const bool pressed = k->is_pressed;
++  if (pressed != was_pressed)
++    bitmap_set(key_press_states, key, pressed);
++  if (mapped == GP_BUTTON_NONE && active_buttons[key] == GP_BUTTON_NONE)
++    return;
+ 
 -    // Finally, update the key state
 -    bitmap_set(key_press_states, key, k->is_pressed);
 -    break;
--  }
++  if (!pressed) {
++    if (active_buttons[key] != GP_BUTTON_NONE)
++      active_buttons[key] = GP_BUTTON_NONE;
++  } else if (gamepad_layer && !was_pressed &&
++             mapped >= GP_BUTTON_A && mapped <= GP_BUTTON_RB) {
++    /* A digital owner keeps its press-time button across layer changes. */
++    active_buttons[key] = mapped;
+   }
 -  case GP_BUTTON_LS_UP ... GP_BUTTON_RT: {
 -    // Update the maximum analog value for the analog button
 -    ANALOG_STATE(keycode) = M_MAX(ANALOG_STATE(keycode), k->distance);
@@ -3159,10 +3215,7 @@ index f4420e6..7fbba4c 100644
 -    break;
 -  }
 -  }
-+void xinput_init(void) {
-+  analog_cache_valid = false;
-+  report_sent = false;
- }
+-}
  
 -void xinput_task(void) {
 -  static xinput_report_t last_report = {.report_size = sizeof(xinput_report_t)};
@@ -3190,43 +3243,27 @@ index f4420e6..7fbba4c 100644
 -      // Otherwise, we combine the opposite axes.
 -      joystick_states[i] =
 -          abs((int16_t)ANALOG_STATE(pos_axis) - ANALOG_STATE(neg_axis));
-+void xinput_process(uint8_t key, bool gamepad_layer) {
-+  const key_state_t *k = &key_matrix[key];
-+  const uint8_t mapped = scan_buttons[key];
-+  const bool was_pressed = bitmap_get(key_press_states, key);
-+  const bool pressed = k->is_pressed;
-+
-+  if (!pressed) {
-+    if (active_buttons[key] != GP_BUTTON_NONE)
-+      active_buttons[key] = GP_BUTTON_NONE;
-+  } else if (gamepad_layer && !was_pressed &&
-+             mapped >= GP_BUTTON_A && mapped <= GP_BUTTON_RB) {
-+    /* A digital owner keeps its press-time button across layer changes. */
-+    active_buttons[key] = mapped;
-   }
-+  if (pressed != was_pressed)
-+    bitmap_set(key_press_states, key, pressed);
+-  }
++  /* Recompute the logical buttons as an OR over all physical owners. */
++  report.buttons |= keycode_to_bm[active_buttons[key]];
  
 -  // Apply the analog curve to joystick states
 -  for (uint32_t i = 0; i < 2; i++) {
 -    uint16_t *state = &joystick_states[i * 2];
-+  /* Recompute the logical buttons as an OR over all physical owners. */
-+  report.buttons |= keycode_to_bm[active_buttons[key]];
++  if (gamepad_layer && mapped >= GP_BUTTON_LS_UP && mapped <= GP_BUTTON_RT)
++    ANALOG_STATE(mapped) = M_MAX(ANALOG_STATE(mapped), k->distance);
++}
  
 -    uint32_t x = state[0], y = state[1];
 -    const uint32_t magnitude = usqrt32(x * x + y * y);
 -    if (magnitude == 0)
 -      // If magnitude is zero, skip analog curve processing
 -      continue;
-+  if (gamepad_layer && mapped >= GP_BUTTON_LS_UP && mapped <= GP_BUTTON_RT)
-+    ANALOG_STATE(mapped) = M_MAX(ANALOG_STATE(mapped), k->distance);
-+}
- 
--    // Calculate the maximum magnitude for the joystick vector
 +static unsigned axis_magnitude(uint8_t neg, uint8_t pos, bool snappy) {
 +  return snappy ? M_MAX(neg, pos) : (unsigned)abs((int)pos - neg);
 +}
-+
+ 
+-    // Calculate the maximum magnitude for the joystick vector
 +static void prepare_stick(unsigned stick, const gamepad_options_t *options) {
 +  const unsigned i = stick * 2;
 +  const uint8_t nx = ANALOG_STATE(joystick_axes[i][0]);
@@ -3373,7 +3410,7 @@ index f4420e6..7fbba4c 100644
  }
  
  //---------------------------------------------------------------------+
-@@ -257,7 +276,13 @@ void xinput_task(void) {
+@@ -257,7 +296,13 @@ void xinput_task(void) {
  
  static void xinput_driver_init(void) {}
  
@@ -3388,7 +3425,7 @@ index f4420e6..7fbba4c 100644
  
  static uint16_t xinput_driver_open(uint8_t rhport,
                                     const tusb_desc_interface_t *desc_intf,
-@@ -270,6 +295,8 @@ static uint16_t xinput_driver_open(uint8_t rhport,
+@@ -270,6 +315,8 @@ static uint16_t xinput_driver_open(uint8_t rhport,
                                    &endpoint_out, &endpoint_in),
                0);
  
@@ -3397,7 +3434,7 @@ index f4420e6..7fbba4c 100644
      return XINPUT_DESC_LEN;
    }
  
-@@ -285,6 +312,9 @@ xinput_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
+@@ -285,6 +332,9 @@ xinput_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
  static bool xinput_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
                                    xfer_result_t result,
                                    uint32_t xferred_bytes) {

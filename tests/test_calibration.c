@@ -79,7 +79,12 @@ static bool reading(unsigned key, uint16_t logical, unsigned duration, bool acti
     for (unsigned i = 0; i < duration; i += 2u) {
         clock_ms += 2u;
         he36_cal_tick(clock_ms);
-        ready = he36_cal_sample(key, HE36_CAL_ADC_MAX - logical, logical, logical, active);
+        const he36_cal_input_t sample = he36_cal_input(key, HE36_CAL_ADC_MAX - logical,
+                                                       logical, logical, active);
+        const he36_cal_record_t record = he36_cal_record(key);
+        assert(sample.rest == record.rest && sample.bottom == record.bottom);
+        assert(sample.distance == (sample.armed ? he36_cal_distance(key, logical) : 0u));
+        ready = sample.armed;
     }
     return ready;
 }
