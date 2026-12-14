@@ -53,6 +53,7 @@ param(
     [switch]$Hse,
     [switch]$RgbDiagnostic,
     [switch]$OptimizeForSpeed,
+    [switch]$EnableLto,
     [switch]$PersistentSettings,
     [switch]$FastScan,
     [switch]$AdcTimerTriggered,
@@ -177,6 +178,7 @@ try {
         "-DHE36_SCANBENCH_SETTLE_US=$ScanBenchSettleUs",
         "-DHE36_RGB_DIAGNOSTIC=$(if ($RgbDiagnostic) { 'ON' } else { 'OFF' })",
         "-DHE36_OPTIMIZE_FOR_SPEED=$optimizationArg",
+        "-DHE36_ENABLE_LTO=$(if ($EnableLto) { 'ON' } else { 'OFF' })",
         "-DHE36_LED_KEY_ORDER=$KeyOrder",
         "-DHE36_LED_BAR_ORDER=$BarOrder"
     )

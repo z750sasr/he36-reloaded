@@ -112,6 +112,7 @@ endif()
 if(HE36_CALIBRATION_FLASH_WRITES AND NOT HE36_PER_KEY_CALIBRATION)
     message(FATAL_ERROR "HE36_CALIBRATION_FLASH_WRITES requires HE36_PER_KEY_CALIBRATION")
 endif()
+option(HE36_ENABLE_LTO "Enable app-only GCC link time optimization" OFF)
 option(HE36_OPTIMIZE_FOR_SPEED "Use -O2 instead of the default -Os for firmware and USB objects" OFF)
 if(HE36_OPTIMIZE_FOR_SPEED)
     set(_he36_optimization_flag -O2)
@@ -483,6 +484,20 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
             target_compile_definitions(he36_hmk PRIVATE HE36_USB_REMOTE_WAKEUP=1)
         endif()
         he36_configure_image(he36_hmk)
+        if(HE36_ENABLE_LTO)
+            target_compile_options(he36_hmk PRIVATE $<$<COMPILE_LANGUAGE:C>:-flto>)
+            target_compile_options(he36_hmk_tusb PRIVATE -flto)
+            target_link_options(he36_hmk PRIVATE ${_he36_optimization_flag} -flto)
+            # Keep IRQ entry, RAM writer, relocated effects, and startup ABI boundaries.
+            set_source_files_properties(
+                platform/ch32v305/adc.c platform/ch32v305/usb_hs.c
+                platform/ch32v305/clock.c platform/ch32v305/flash_settings.c
+                platform/ch32v305/libc_min.c platform/ch32v305/mailbox.c
+                port/libhmk/rgb_effects.c port/libhmk/rgb_install.c
+                port/libhmk/settings.c bsp/he36/sensor.c bsp/he36/led_strip.c
+                bsp/he36/led_encode.c
+                PROPERTIES COMPILE_OPTIONS "-fno-lto")
+        endif()
         if(HE36_FAST_SCAN)
             target_compile_definitions(he36_hmk PRIVATE HE36_FAST_SCAN=1)
         endif()
