@@ -490,14 +490,14 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
             target_compile_options(he36_hmk_tusb PRIVATE -flto)
             target_link_options(he36_hmk PRIVATE ${_he36_optimization_flag} -flto)
             # Keep IRQ entry, RAM writer, relocated effects, and startup ABI boundaries.
-            set_source_files_properties(
+            set_property(SOURCE
                 platform/ch32v305/adc.c platform/ch32v305/usb_hs.c
                 platform/ch32v305/clock.c platform/ch32v305/flash_settings.c
                 platform/ch32v305/libc_min.c platform/ch32v305/mailbox.c
                 port/libhmk/rgb_effects.c port/libhmk/rgb_install.c
                 port/libhmk/settings.c bsp/he36/sensor.c bsp/he36/led_strip.c
                 bsp/he36/led_encode.c
-                PROPERTIES COMPILE_OPTIONS "-fno-lto")
+                APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
         endif()
         if(HE36_FAST_SCAN)
             target_compile_definitions(he36_hmk PRIVATE HE36_FAST_SCAN=1)
@@ -560,8 +560,8 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
         endif()
         if(HE36_RGB_EFFECTS)
             target_sources(he36_hmk PRIVATE port/libhmk/rgb_effects.c port/libhmk/rgb_install.c)
-            set_source_files_properties(port/libhmk/rgb_effects.c PROPERTIES
-                COMPILE_OPTIONS "-fno-jump-tables;-fno-tree-switch-conversion")
+            set_property(SOURCE port/libhmk/rgb_effects.c APPEND PROPERTY COMPILE_OPTIONS
+                -fno-jump-tables -fno-tree-switch-conversion)
             if(HE36_RGB_BRIGHTNESS_EXPERIMENT)
                 target_compile_definitions(he36_hmk PRIVATE HE36_RGB_BRIGHTNESS_EXPERIMENT=1)
             endif()

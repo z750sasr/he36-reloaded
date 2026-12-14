@@ -92,6 +92,8 @@ param(
     # control that tells "the firmware wedged" apart from "the supply sagged".
     [ValidateRange(0, 100)][int]$LedLevel = 100,
     [string]$BuildDir = "build",
+    [string]$LibhmkDir,
+    [string]$TinyUsbDir,
     [string]$Python = "python"
 )
 
@@ -137,7 +139,16 @@ try {
     $hseArg = if ($Hse) { "ON" } else { "OFF" }
     $optimizationArg = if ($OptimizeForSpeed) { "ON" } else { "OFF" }
     $persistentArg = if ($Foundation -or $PersistentSettings) { "ON" } else { "OFF" }
-    Invoke-Native -Exe $Python -What "cmake configure" -Arguments @(
+    $dependencyOptions = @()
+    if ($LibhmkDir) {
+        $LibhmkDir = (Resolve-Path -LiteralPath $LibhmkDir -ErrorAction Stop).ProviderPath
+        $dependencyOptions += "-DHE36_LIBHMK_DIR=$LibhmkDir"
+    }
+    if ($TinyUsbDir) {
+        $TinyUsbDir = (Resolve-Path -LiteralPath $TinyUsbDir -ErrorAction Stop).ProviderPath
+        $dependencyOptions += "-DHE36_TINYUSB_DIR=$TinyUsbDir"
+    }
+    Invoke-Native -Exe $Python -What "cmake configure" -Arguments (@(
         "-m", "cmake", "-S", ".", "-B", $BuildDir, "-G", "Ninja",
         "--toolchain=cmake/riscv-none-elf.cmake",
         "-DCMAKE_BUILD_TYPE=MinSizeRel",
@@ -181,12 +192,14 @@ try {
         "-DHE36_ENABLE_LTO=$(if ($EnableLto) { 'ON' } else { 'OFF' })",
         "-DHE36_LED_KEY_ORDER=$KeyOrder",
         "-DHE36_LED_BAR_ORDER=$BarOrder"
-    )
+    ) + $dependencyOptions)
 
     Invoke-Native -Exe $ninja -What "build" -Arguments @("-C", $BuildDir)
 
     if (-not $SkipTests) {
         $testOptions = @{ Python = $Python }
+        if ($LibhmkDir) { $testOptions.LibhmkDir = $LibhmkDir }
+        if ($TinyUsbDir) { $testOptions.TinyUsbDir = $TinyUsbDir }
         if ($Foundation) {
             $testOptions.FoundationApp = Join-Path $BuildDir "artifacts/he36_hmk.bin"
         }

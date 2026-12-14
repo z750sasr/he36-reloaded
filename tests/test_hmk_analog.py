@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
+import json
 import pathlib
 import struct
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -121,6 +126,56 @@ class AnalogProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "telemetry response"):
             analog.decode_telemetry_reply(reply, 2)
         self.assertEqual(analog.scan_counter_delta(0xFFFFFFFE, 3), 5)
+
+    def test_scan_telemetry_without_detailed_samples_preserves_status(self):
+        class CountersOnlyDevice:
+            tick = 0
+
+            def ask_command(self, request):
+                command, page = request[:2]
+                reply = bytearray(64)
+                reply[0] = command
+                if command == analog.COMMAND_SCAN_STATS:
+                    return reply
+                if command == analog.COMMAND_SCAN_DIAGNOSTICS:
+                    reply[1:5] = bytes([1, 1, 12, 0])
+                    struct.pack_into("<II", reply, 5, 12_000_000, 18_000_000)
+                    reply[63] = 1
+                    return reply
+                if command != analog.COMMAND_SCAN_TELEMETRY:
+                    raise AssertionError(f"unexpected command {command:#x}")
+                reply[1:3] = bytes([1, page])
+                words = [0] * 15
+                if page == 0:
+                    words[13:15] = [18_000_000, 4]
+                elif page == 1:
+                    words[:6] = [self.tick, self.tick // 750, self.tick // 2250,
+                                 self.tick // 750, self.tick // 750, self.tick // 2250]
+                    words[13] = 3
+                    self.tick += 18_000_000
+                elif page == 4:
+                    words[3:6] = [2, 0x88, 1]
+                struct.pack_into("<15I", reply, 4, *words)
+                return reply
+
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(analog.time, "sleep"), patch.object(
+            analog.time, "monotonic", side_effect=[0, 0, 1, 1]
+        ):
+            analog.command_scan_telemetry(
+                CountersOnlyDevice(), SimpleNamespace(legacy=False, seconds=1, evidence=False)
+            )
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["rates_per_second"]["processed_matrices"], 8_000)
+        self.assertEqual(result["counters"]["queue_high_water"], 3)
+        self.assertEqual(result["configuration"]["bank_target_overruns"], 4)
+        self.assertEqual(result["settings_pauses"], 2)
+        self.assertEqual(result["qingke_interrupt_control"], 0x88)
+        self.assertTrue(result["dma1_ch1_irq_enabled"])
+        for timing in result["timings"].values():
+            self.assertEqual(timing["window_count"], 0)
+            self.assertIsNone(timing["window_mean_ticks"])
+            self.assertIsNone(timing["boot_max_ticks"])
 
     def test_request_is_read_only_analog_command(self):
         packet = analog.analog_request(21)
