@@ -731,3 +731,128 @@ distance caching, RGB policy scheduling, flash-backed profile reads, and
 dirty layout traversal need hardware evidence of a bottleneck. The small
 static SRAM margin also weighs against additional caches. DMA retains its
 address reload, transaction validation, and synchronization checks.
+
+## Final low-risk performance comparison
+
+Build E is the current build-comprehensive-performance application. Builds A
+through D are under build-comprehensive-performance/comparison. The five
+builds use the same 144 MHz baseline feature set and build metadata. The
+scanbench settings are sample code 1 and 5 ?s. The application still reads
+its active ADC tuning from saved settings at startup. Active tuning on the
+physical keyboard is pending verification.
+
+| Build | LTO | Detailed ADC timing | RGB idle fast path | BIN bytes | Fast flash bytes | Slow RGB bytes | Static SRAM bytes | Free below stack floor |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| A | Off | On | No | 97,760 | 97,716 | 3,840 | 24,492 | 84 B |
+| B | Off | Off | No | 97,172 | 97,128 | 3,840 | 24,348 | 228 B |
+| C | On | On | No | 95,176 | 95,132 | 3,840 | 24,504 | 72 B |
+| D | On | Off | No | 94,576 | 94,532 | 3,840 | 24,364 | 212 B |
+| E | On | Off | Yes | 94,528 | 94,484 | 3,840 | 24,364 | 212 B |
+
+LTO saved 2,584 BIN bytes in A versus C. Turning detailed ADC timing off
+saved 588 BIN bytes and 144 static SRAM bytes in A versus B. E saved another
+48 BIN bytes over D. The idle host test checks that an empty poll performs
+zero microsecond clock reads and that a request to either strip wakes the
+encoder. The stack region is the same in every build. The free-column
+values are static margins from the memory report. Peak stack use on the
+keyboard remains unmeasured.
+
+### Retained changes and validation
+
+- Application LTO compiles eligible application and TinyUSB objects with
+  -flto and links at -O2 -flto. ADC and USB interrupt code, flash writers,
+  relocated RGB code, and the other sensitive objects retain a later
+  -fno-lto. The RGB effects object also retains -fno-jump-tables and
+  -fno-tree-switch-conversion. The linker map and ELF show the vector table
+  at 0x08000140, the settings writer at 0x20000000, and RGB code at 0x08030000.
+  Both interrupt handlers return with mret.
+- Counters-only builds retain scan diagnostic, transport diagnostic, USB
+  status, and USB timing features. E retains scanner stall and timeout
+  handling and legacy gap measurements. The phase timing object is absent
+  from B, D, and E. Disassembly of A and B confirms that the SysTick reads
+  for detailed timing disappear from the DMA ISR, ADC collection, and
+  foreground analog processing. The host diagnostic test verifies that
+  zero-count timing triples produce unavailable latency values and that
+  page 4 still returns the pause and interrupt fields.
+- E checks both phases and pending flags before reading the clock. Power,
+  output, Caps Lock, brightness, and scheduled changes still queue work.
+  Recovery queues a retry and remains serviceable through its existing
+  states. The host tests cover transport deadlines, DMA ownership, recovery,
+  power transitions, and flash gating.
+- All five applications passed 84 ELF checks and Foundation packaging.
+  The recovery BIN, reset stub BIN, and scanbench BIN match byte for byte
+  across A through E. The host suite passed against E, including 728,070
+  main C checks and the separate ADC, USB, XInput, calibration, RGB, settings,
+  and recovery suites. Python ran 71 tests with one skipped legacy-probe
+  fixture. Build and test logs are in the comparison folder.
+
+The E application SHA-256 is
+f43824c5f272d1b59a20b4c4cb51e7ed8c2b1e46e67f28c2bd27ac92c7a8da7e.
+The application BIN and matching Foundation HEX are in the E artifacts
+directory. Each variant has an ELF validation JSON, linker map, and memory
+report next to its firmware.
+
+### Reproduce a variant
+
+Use source commit 99ccc0d for A?D and dd79bcc for E in a checkout of this
+project. Select the variant before running these commands. Keep the saved
+generated header if you need to reproduce the published hash, including
+its common Git metadata. The build command below uses the same pinned
+dependencies that produced the published images.
+
+~~~powershell
+$variant = 'E'
+$published = 'C:\GitHub\he36_reloadeduild-comprehensive-performance'
+$output = "build-low-risk-repro-$variant"
+$env:SOURCE_DATE_EPOCH = '1797206400'
+$baseline = @{
+    Foundation = $true
+    OptimizeForSpeed = $true
+    PersistentSettings = $true
+    FastScan = $true
+    AdcTimerTriggered = $true
+    AdcDmaIrqScan = $true
+    PerKeyCalibration = $true
+    CalibrationFlashWrites = $true
+    KeyboardPriority = $true
+    KeyboardFastRearm = $true
+    KeyboardEarlyDispatch = $true
+    ReliableKeyboard = $true
+    KeyboardTransitionQueue = $true
+    RgbEffects = $true
+    RgbSmooth30Fps = $true
+    RgbLightbar60Fps = $true
+    RgbTransportRecovery = $true
+    RgbBrightnessExperiment = $true
+    UsbRemoteWakeup = $true
+    TransportDiagnostics = $true
+    UsbStatusPages = $true
+    UsbPerfDiagnostics = $true
+    CompatibilityStage = 5
+    RawOnlyScan = $true
+    InterleavedAdcPolling = $true
+    ScanDiagnostics = $true
+    BuildScanBenchmark = $true
+    ScanBenchSampleCode = 1
+    ScanBenchSettleUs = 5
+    LibhmkDir = Join-Path $published 'dependencies/libhmk'
+    TinyUsbDir = Join-Path $published 'dependencies/tinyusb'
+}
+./tools/build.ps1 @baseline -BuildDir $output -EnableLto:($variant -in 'C','D','E') -DisableDetailedPerfTiming:($variant -in 'B','D','E') -SkipTests
+$original = if ($variant -eq 'E') { $published } else { Join-Path $published "comparison/$variant" }
+Copy-Item -LiteralPath (Join-Path $original 'generated/he36_build.h') -Destination "$output/generated/he36_build.h" -Force
+python -m cmake --build $output
+~~~
+
+### Pending hardware A/B
+
+Keyboard and gamepad scan rates, queue pressure, ADC and USB errors, input
+latency, stack high-water, and RGB behavior on the physical keyboard remain
+pending. Compare sustained runs at identical active ADC tuning, profile,
+polling rate, and lighting settings. Use the instrumented A or C for ADC
+phase and ISR timing. Use D versus E to isolate idle polling with lighting
+off, static, animated, and reactive, including Caps Lock, brightness,
+suspend/resume, recovery, and flash saves. Verify Rapid Trigger, advanced
+keys, output release, and USB reliability on the keyboard. Keep detailed
+USB latency instrumentation for these runs. The optional F variant is
+deferred until the hardware comparison shows a reason to trade it away.
