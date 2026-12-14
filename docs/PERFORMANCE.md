@@ -643,3 +643,91 @@ Candidate hardware throughput, latency and queue pressure remain untested.
 | `he36_hmk.elf` | `c57c744d34b5640491921031ac02d6781609a0f8edb487e442d7f298a70b6a35` |
 | `he36_app_commit.bin` | `6c13da0a79664ab3a52b28714b030dacd19e72fb2ca0163404f94130d4205c8c` |
 | `he36_foundation.hex` | `cdd6693499b53a7682309d1637d3c1bfa3e9405440552761097309200ec73fbd` |
+
+## Comprehensive firmware performance candidate
+
+The candidate is built from source commit 02bb307 in
+build-comprehensive-performance. The control is build-xinput-performance.
+The staged control build reproduced all 18 original BIN and HEX files. The
+independent clean candidate build reproduced all 18 candidate files using
+the committed dependency patch and the saved generated/he36_build.h.
+
+| Commit | Changes |
+| --- | --- |
+| 67ff853, 346496e | Aligned word copy, fill, and comparison. Exact SPI nibble encoding and a black tail prepared at initialization. |
+| b4f2a1b, d1f912a | Break-before-make switching from the canonical wiring in flash. Fewer DMA configuration accesses with readback and transaction checks preserved. Matrix reads foreground-owned samples after bank validation. |
+| 2c65c3c, c401d16 | Optional scan phase timing, watchdog pacing, inter-page clock reads only during the active gap, and shared foreground timestamps. |
+| d07b58d, 346496e, e7cdb00 | Combined calibration sample and result, unchanged-key layout exit, unmapped XInput fast path, and exact 8-bit square-root factors. |
+| 3b0cdd9, 02bb307 | Performance preset, opt-in application LTO, and newline-independent TinyUSB patching. |
+
+### Offline results
+
+| Image | BIN bytes | Fast flash bytes | Static SRAM bytes | Free below stack floor |
+| --- | ---: | ---: | ---: | ---: |
+| XInput performance control | 98,064 | 98,020 | 24,552 | 24 B |
+| Standard candidate | 97,760 | 97,716 | 24,492 | 84 B |
+| Candidate with detailed ADC timing disabled | 97,172 | 97,128 | 24,348 | 228 B |
+| Candidate with application LTO | 95,844 | 95,800 | 24,504 | 72 B |
+
+All four executables passed the 84 application ELF checks. The three candidate
+variants passed Foundation packaging and produced byte-identical recovery and
+reset-stub binaries to one another. The linker still reserves the same stack
+region and 3,840 bytes of RGB code in slow flash. Disassembly confirms that
+the ADC and USB interrupt handlers return with mret in the standard and LTO
+images. It shows aligned word accesses in the memory fast paths and a call
+to __udivdi3 from he36_millis(). Sharing timestamps reduces how often the
+foreground needs the extended timebase conversion.
+
+The host suite ran 70 Python tests and skipped the archived legacy probe
+check because its fixture binary is absent. All 728,070 checks in the main C
+suite and the separate scan, Foundation transfer, RGB, keyboard queue, wake,
+calibration, and flash-controller suites passed. XInput ran 327,680 vectors,
+including the full circular input grid with a linear curve. The RGB test
+compared all 256 bytes with the original bit-at-a-time encoding in both
+channel orders. The recovery transfer test accepted the 97,760-byte candidate.
+
+Standard application SHA-256
+d2929427775de29ce53fe244676c8187925de40f0006e462a1d42cc08cb245e0.
+
+The control and candidate each have a he36_hmk-memory.md in their artifacts
+folder. The candidate includes the ELF, linker map, ELF validation JSON,
+application BIN, and matching Foundation package.
+
+### Reproduce the build
+
+From the project root with xPack GCC and Ninja installed, use the candidate
+dependency directories. They contain pinned libhmk with external/libhmk.patch
+applied and pinned TinyUSB.
+
+~~~powershell
+$existing = (Resolve-Path build-comprehensive-performance).ProviderPath
+$libhmk = Join-Path $existing 'dependencies/libhmk'
+$tinyusb = Join-Path $existing 'dependencies/tinyusb'
+$ninja = (Get-Command ninja.exe).Source
+python -m cmake -S . -B build-performance-repro -G Ninja -C cmake/comprehensive-performance.cmake --toolchain=cmake/riscv-none-elf.cmake "-DCMAKE_MAKE_PROGRAM=$ninja" "-DHE36_LIBHMK_DIR=$libhmk" "-DHE36_TINYUSB_DIR=$tinyusb" "-DHE36_BUILD_TIME=2026-12-14T00:00:00Z"
+Copy-Item -LiteralPath (Join-Path $existing 'generated/he36_build.h') -Destination build-performance-repro/generated/he36_build.h -Force
+python -m cmake --build build-performance-repro
+~~~
+
+Use source commit 02bb307 and copy the saved generated header after
+configuration for an exact rebuild. Select a separate build directory with
+-DHE36_ENABLE_LTO=ON to build the LTO variant. Set
+-DHE36_DETAILED_PERF_TIMING=OFF to suppress optional ADC phase measurements
+while retaining scan counters, extrema, and fault reporting. Detailed USB
+timing remains independently selectable with HE36_USB_PERF_DIAGNOSTICS.
+
+### Pending hardware measurements and deferred optimizations
+
+Hardware before/after performance and reliability are pending. Record the
+actual saved ADC tuning, sustained acquired and processed matrix rates, bank
+intervals, ISR and foreground timings, queue pressure, and USB errors under
+identical settings and workload. Include typing, multi-axis gamepad input,
+profiles 1 and 5, Rapid Trigger, macros, configurator reads, RGB brightness,
+suspend and reconnect, and settings and calibration saves. Check all 36
+physical keys and measure real-time macro cadence as the loop gets faster.
+
+Further changes to HID idle tracking, curved XInput caching, calibration
+distance caching, RGB policy scheduling, flash-backed profile reads, and
+dirty layout traversal need hardware evidence of a bottleneck. The small
+static SRAM margin also weighs against additional caches. DMA retains its
+address reload, transaction validation, and synchronization checks.
