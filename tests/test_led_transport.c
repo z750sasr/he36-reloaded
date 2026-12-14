@@ -114,6 +114,23 @@ static void test_brightness(void)
     he36_led_finalize(output, NULL, HE36_LED_KEY_COUNT, 3, overlay_index, blue);
     assert(output[overlay_index].b == 0u);
 
+    /* Compare every input byte with the original bit-at-a-time wire encoding. */
+    for (unsigned value = 0; value < 256; ++value) {
+        uint32_t expected = 0u;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            expected = (expected << 4) | ((value & (0x80u >> bit)) ? 0xEu : 0x8u);
+        uint8_t spi[12];
+        for (unsigned order = HE36_LED_RGB; order <= HE36_LED_GRB; ++order) {
+            he36_led_encode_final_spi(spi, (he36_led_rgb_t){(uint8_t)value, 0, 0}, order);
+            const unsigned red = order == HE36_LED_RGB ? 0u : 4u;
+            for (unsigned i = 0; i < sizeof(spi); ++i) {
+                const uint8_t byte = i >= red && i < red + 4
+                    ? (uint8_t)(expected >> (24u - (i - red) * 8u)) : 0x88u;
+                assert(spi[i] == byte);
+            }
+        }
+    }
+
     /* Set a raw wire limit independently, including 255 rather than overflow to 0. */
     uint8_t pwm[24];
     he36_led_encode_final_pwm(pwm, (he36_led_rgb_t){255, 0, 0}, HE36_LED_RGB, HE36_LED_ONE_TICKS);
