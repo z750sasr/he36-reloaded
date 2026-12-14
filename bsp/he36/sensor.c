@@ -101,6 +101,12 @@ static inline uint32_t scan_time(uint32_t microseconds)
  * pass boundary cannot smuggle half-settled samples into the published pass.
  */
 
+/* Computed from the canonical wiring once, before any backend starts. */
+static struct {
+    he36_gpio_regs_t *gpio;
+    uint32_t mask;
+} s_bank_output[HE36_BANK_COUNT];
+
 static he36_gpio_regs_t *port_regs(char port)
 {
     switch (port) {
@@ -119,9 +125,8 @@ static he36_gpio_regs_t *port_regs(char port)
 static void banks_disable_all(void)
 {
     for (unsigned i = 0; i < HE36_BANK_COUNT; i++) {
-        he36_gpio_regs_t *g = port_regs(he36_bank_pins[i].port);
-
-        he36_gpio_write(g, 1u << he36_bank_pins[i].pin, 1u << he36_bank_pins[i].pin);
+        he36_gpio_write(s_bank_output[i].gpio, s_bank_output[i].mask,
+                        s_bank_output[i].mask);
     }
 }
 
@@ -130,23 +135,17 @@ static void bank_select(unsigned bank)
 {
     banks_disable_all();
     if (bank < HE36_BANK_COUNT) {
-        he36_gpio_regs_t *g = port_regs(he36_bank_pins[bank].port);
-        uint32_t mask = 1u << he36_bank_pins[bank].pin;
-
-        he36_gpio_write(g, mask, 0u); /* 0 = enabled (active low) */
+        he36_gpio_write(s_bank_output[bank].gpio, s_bank_output[bank].mask,
+                        0u); /* 0 = enabled (active low) */
     }
 }
 
 /* Normal scanning changes only the active-low pair, with break-before-make. */
 static inline void bank_switch(unsigned old_bank, unsigned new_bank)
 {
-    he36_gpio_regs_t *old_gpio = port_regs(he36_bank_pins[old_bank].port);
-    he36_gpio_regs_t *new_gpio = port_regs(he36_bank_pins[new_bank].port);
-    const uint32_t old_mask = 1u << he36_bank_pins[old_bank].pin;
-    const uint32_t new_mask = 1u << he36_bank_pins[new_bank].pin;
-
-    he36_gpio_write(old_gpio, old_mask, old_mask); /* disable old first */
-    he36_gpio_write(new_gpio, new_mask, 0u);       /* then enable new */
+    he36_gpio_write(s_bank_output[old_bank].gpio, s_bank_output[old_bank].mask,
+                    s_bank_output[old_bank].mask);
+    he36_gpio_write(s_bank_output[new_bank].gpio, s_bank_output[new_bank].mask, 0u);
 }
 
 static void publish_bank(unsigned bank, const volatile uint16_t *samples)
@@ -523,8 +522,11 @@ int he36_sensor_init(uint8_t adc_sample_code, uint16_t settle_us)
     /* Bank enables: push-pull outputs, all inactive before anything else. */
     for (unsigned i = 0; i < HE36_BANK_COUNT; i++) {
         he36_gpio_regs_t *g = port_regs(he36_bank_pins[i].port);
-
+        const uint32_t mask = 1u << he36_bank_pins[i].pin;
+        s_bank_output[i].gpio = g;
+        s_bank_output[i].mask = mask;
         he36_gpio_clock(g);
+        he36_gpio_write(g, mask, mask); /* Preload inactive before enabling output. */
         he36_gpio_config(g, he36_bank_pins[i].pin, HE36_GPIO_OUT_PP_50);
     }
     banks_disable_all();

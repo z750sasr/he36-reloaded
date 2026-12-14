@@ -186,25 +186,29 @@ static int adc_dma_arm_finite(void)
 {
     he36_dma_channel_regs_t *ch = HE36_DMA1_CH1;
 
-    ch->CFGR &= ~HE36_DMA_CFGR_EN;
+    const uint32_t config = HE36_DMA_CFGR_MINC | HE36_DMA_CFGR_PSIZE_HW |
+        HE36_DMA_CFGR_MSIZE_HW | HE36_DMA_CFGR_PL_HIGH
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+        | HE36_DMA_CFGR_TCIE | HE36_DMA_CFGR_TEIE
+#endif
+        ;
+    /* ADC owns CH1; write its entire invariant configuration with EN clear.
+     * Keep reloading MADDR together with CNTR so each transaction owns the
+     * original twelve-sample buffer after either completion or recovery. */
+    ch->CFGR = config;
     HE36_DMA1->INTFCR = 0x0Fu; /* DMA1 channel 1 flags only. */
     ch->MADDR = (uint32_t)s_buffer;
     ch->CNTR = s_count;
-    ch->CFGR = (ch->CFGR & ~(HE36_DMA_CFGR_CIRC | HE36_DMA_CFGR_DIR)) |
-        HE36_DMA_CFGR_MINC | HE36_DMA_CFGR_PSIZE_HW |
-        HE36_DMA_CFGR_MSIZE_HW | HE36_DMA_CFGR_PL_HIGH;
+    ch->CFGR = config | HE36_DMA_CFGR_EN;
+    const uint32_t actual = ch->CFGR;
 #ifdef HE36_ADC_DMA_IRQ_SCAN
     const uint32_t irq_mask = HE36_DMA_CFGR_TCIE | HE36_DMA_CFGR_HTIE | HE36_DMA_CFGR_TEIE;
-    const uint32_t irq_config = HE36_DMA_CFGR_TCIE | HE36_DMA_CFGR_TEIE;
-    ch->CFGR = (ch->CFGR & ~irq_mask) | irq_config;
-    if ((ch->CFGR & irq_mask) != irq_config) {
+    if ((actual & irq_mask) != (config & irq_mask)) {
         he36_adc_failure_report(HE36_ADC_FAIL_DMA_CONFIGURATION);
         return -1;
     }
 #endif
-    ch->CFGR |= HE36_DMA_CFGR_EN;
-    if ((ch->CFGR & HE36_DMA_CFGR_EN) == 0u || ch->CNTR != s_count ||
-        (ch->CFGR & HE36_DMA_CFGR_CIRC) != 0u ||
+    if (actual != (config | HE36_DMA_CFGR_EN) || ch->CNTR != s_count ||
         ch->PADDR != (uint32_t)&HE36_ADC1->RDATAR ||
         ch->MADDR != (uint32_t)s_buffer) {
         he36_adc_failure_report(HE36_ADC_FAIL_DMA_ARM);
