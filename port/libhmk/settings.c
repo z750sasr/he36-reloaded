@@ -136,13 +136,19 @@ void he36_settings_task(void)
         return;
 #endif
     static uint32_t last_page_end;
-    const uint32_t now = (uint32_t)he36_micros();
+    static bool page_gap_pending = true;
 #ifdef HE36_PER_KEY_CALIBRATION
     he36_cal_tick(he36_millis());
 #endif
-    /* Give USB and scan several normal loop passes between page operations. */
+    /* Read the microsecond clock only during the minimum inter-page gap.
+     * Calibration's millisecond clock still advances on every eligible pass. */
+    if (page_gap_pending) {
+        if ((uint32_t)((uint32_t)he36_micros() - last_page_end) < 2000u)
+            return;
+        page_gap_pending = false;
+    }
     if (he36_settings_journal_status() == HE36_SETTINGS_BUSY &&
-        (uint32_t)(now - last_page_end) >= 2000u && he36_led_clock_change_safe()) {
+        he36_led_clock_change_safe()) {
 #ifdef HE36_ADC_DMA_IRQ_SCAN
         he36_sensor_pause();
 #endif
@@ -156,19 +162,21 @@ void he36_settings_task(void)
         }
 #endif
         last_page_end = (uint32_t)he36_micros();
+        page_gap_pending = true;
 #ifdef HE36_PER_KEY_CALIBRATION
         he36_cal_pause_observations();
 #endif
     }
 #ifdef HE36_CALIBRATION_FLASH_WRITES
     else if (he36_settings_journal_status() != HE36_SETTINGS_BUSY &&
-             now - last_page_end >= 2000u && he36_led_clock_change_safe() &&
+             he36_led_clock_change_safe() &&
              he36_cal_page_ready()) {
         he36_sensor_pause();
         he36_cal_page_service();
         he36_sensor_resume();
         he36_cal_pause_observations();
         last_page_end = (uint32_t)he36_micros();
+        page_gap_pending = true;
     }
 #endif
 }

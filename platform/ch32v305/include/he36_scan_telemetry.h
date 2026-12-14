@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifndef HE36_DETAILED_PERF_TIMING
+#define HE36_DETAILED_PERF_TIMING 1
+#endif
+
 typedef struct {
     uint32_t count;
     uint32_t total;

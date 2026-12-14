@@ -66,7 +66,7 @@ static uint32_t s_consumer_generation;
 static unsigned s_expected_bank;
 static unsigned s_restart_attempts;
 static int s_paused;
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
 static uint32_t s_pause_at;
 #endif
 #else
@@ -214,7 +214,9 @@ static void record_accepted_bank(unsigned bank, uint32_t now, uint32_t selected_
     }
     if (s_diag_have_bank) {
         const uint32_t interval = now - s_diag_last_bank_at;
+#if HE36_DETAILED_PERF_TIMING
         he36_scan_timing_add(&g_he36_scan_timings.bank_interval, interval);
+#endif
         /* 41.667 us per bank is the measurement target for all backends. */
         if (interval > scan_time(125u) / HE36_BANK_COUNT) {
             g_he36_scan_counters.bank_target_overruns++;
@@ -240,14 +242,14 @@ static void record_accepted_bank(unsigned bank, uint32_t now, uint32_t selected_
 #ifdef HE36_ADC_TIMER_TRIGGERED
 static int timer_next_bank(unsigned next_bank, uint32_t completed_banks)
 {
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     const uint32_t switch_at = scan_now();
 #endif
     bank_switch(s_bank, next_bank);
     s_select_at = scan_now();
     he36_adc_failure_set_context(next_bank, completed_banks);
     const int armed = he36_adc_timer_rearm();
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     const uint32_t rearmed_at = scan_now();
 #endif
     if (armed != 0 || he36_adc_trigger_next() != 0) {
@@ -256,7 +258,7 @@ static int timer_next_bank(unsigned next_bank, uint32_t completed_banks)
 #endif
         return -1;
     }
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     he36_scan_timing_add(&g_he36_scan_timings.select_to_arm,
                          he36_adc_timer_armed_at() - s_select_at);
     he36_scan_timing_add(&g_he36_scan_timings.bank_switch, s_select_at - switch_at);
@@ -323,7 +325,9 @@ void he36_sensor_pause(void)
         return;
     }
 #ifdef HE36_SCAN_DIAGNOSTICS
+#if HE36_DETAILED_PERF_TIMING
     s_pause_at = scan_now();
+#endif
     g_he36_scan_counters.settings_pauses++;
 #endif
     irq_scan_quiesce();
@@ -339,7 +343,7 @@ void he36_sensor_resume(void)
     if (irq_scan_start() != 0) {
         g_he36_scan.errors++;
     }
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     he36_scan_timing_add(&g_he36_scan_timings.settings_pause, scan_now() - s_pause_at);
 #endif
 }
@@ -848,7 +852,9 @@ int he36_sensor_poll(void)
     g_he36_scan_perf.polls++;
     if (s_diag_have_poll) {
         const uint32_t gap = now - s_diag_last_poll_at;
+#if HE36_DETAILED_PERF_TIMING
         he36_scan_timing_add(&g_he36_scan_timings.service_interval, gap);
+#endif
         if (gap > g_he36_scan_perf.max_poll_gap_ticks) {
             g_he36_scan_perf.max_poll_gap_ticks = gap;
         }

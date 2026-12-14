@@ -276,7 +276,7 @@ void he36_analog_scan(void)
         layout_release_inputs();
     }
     if (result == 1) {
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && defined(HE36_RGB_EFFECTS) && HE36_DETAILED_PERF_TIMING
         const uint32_t start = HE36_SYSTICK->CNT_L;
 #endif
         analog_publish();
@@ -285,10 +285,10 @@ void he36_analog_scan(void)
         if (he36_sensor_last_bank() == HE36_BANK_COUNT - 1u) {
             g_he36_scan_counters.processed_matrices++;
         }
+#if HE36_DETAILED_PERF_TIMING
         he36_scan_timing_add(&g_he36_scan_timings.foreground_processing,
                              HE36_SYSTICK->CNT_L - start);
-#elif defined(HE36_SCAN_DIAGNOSTICS)
-        (void)start;
+#endif
 #endif
     } else if (result < 0 && !s_sensor_failed) {
         s_sensor_failed = 1;
@@ -516,8 +516,6 @@ void analog_task(void)
                 he36_mailbox_log(&g_he36_mailbox, "watchdog armed late");
             }
         }
-    } else {
-        he36_iwdg_feed();
     }
 
     he36_usb_service();
@@ -530,6 +528,15 @@ void analog_task(void)
     he36_settings_task();
 #endif
     const uint32_t now = he36_millis();
+    /* The application requests an 8-second watchdog. Reuse the foreground
+     * timestamp and keep the feed window small relative to the active reload. */
+    static uint32_t last_feed_ms;
+    const uint32_t timeout_ms = he36_iwdg_timeout_ms();
+    if (timeout_ms != 0u &&
+        now - last_feed_ms >= (timeout_ms < 200u ? timeout_ms / 4u : 50u)) {
+        he36_iwdg_feed();
+        last_feed_ms = now;
+    }
     he36_mailbox_publish(now);
 #ifndef HE36_DIAGNOSTIC_SKIP_RGB_RENDER
     he36_led_config_task(eeconfig->current_profile, layout_get_current_layer());

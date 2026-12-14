@@ -625,7 +625,7 @@ def command_scan_telemetry(dev, args) -> int:
                 "window_count": observations,
                 "window_total_ticks": interval_ticks,
                 "window_mean_ticks": interval_ticks / observations if observations else None,
-                "boot_max_ticks": max_ticks,
+                "boot_max_ticks": max_ticks if count else None,
             }
         timer_hz = config["tim4_clock_hz"]
         if timer_hz:

@@ -170,7 +170,7 @@ static int adc_timer_arm(void)
         return -1;
     }
     s_timer_state = HE36_ADC_TX_ARMED;
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     s_timer_armed_at = HE36_SYSTICK->CNT_L;
 #endif
     HE36_TIM4->CTLR1 |= HE36_TIM_CEN;
@@ -655,14 +655,16 @@ __attribute__((interrupt("machine")))
 void DMA1_Channel1_IRQHandler(void)
 {
 #ifdef HE36_SCAN_DIAGNOSTICS
+#if HE36_DETAILED_PERF_TIMING
     const uint32_t start = HE36_SYSTICK->CNT_L;
+#endif
     g_he36_scan_counters.irq_entries++;
 #endif
     /* HT may accompany TC, but a half transfer never authorizes collection. */
     if ((HE36_DMA1->INTFR & (HE36_DMA_INTFR_TC1 | HE36_DMA_INTFR_TE1)) != 0u) {
         he36_sensor_dma_irq();
     }
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     he36_scan_timing_add(&g_he36_scan_timings.isr_body,
                          HE36_SYSTICK->CNT_L - start);
 #endif
@@ -803,7 +805,7 @@ int he36_adc_timer_collect(uint16_t *destination)
         he36_adc_failure_report(HE36_ADC_FAIL_TRIGGER_STATE);
         return -1;
     }
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     const uint32_t observed_at = HE36_SYSTICK->CNT_L;
 #endif
     uint32_t flags;
@@ -880,10 +882,12 @@ int he36_adc_timer_collect(uint16_t *destination)
      * clearing its compare flag or copying data. */
 #ifdef HE36_SCAN_DIAGNOSTICS
     s_last_boundary_flags = flags;
+#if HE36_DETAILED_PERF_TIMING
     he36_scan_timing_add(&g_he36_scan_timings.snapshot_validation,
                          HE36_SYSTICK->CNT_L - observed_at);
     he36_scan_timing_add(&g_he36_scan_timings.arm_to_observation,
                          observed_at - s_timer_armed_at);
+#endif
 #endif
     HE36_TIM4->CTLR1 &= (uint16_t)~HE36_TIM_CEN;
     HE36_TIM4->INTFR = 0u;
@@ -891,13 +895,13 @@ int he36_adc_timer_collect(uint16_t *destination)
 #ifdef HE36_ADC_DMA_IRQ_SCAN
     __asm__ volatile("fence iorw,iorw" ::: "memory");
 #endif
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     const uint32_t copy_start = HE36_SYSTICK->CNT_L;
 #endif
     for (unsigned i = 0; i < s_count; ++i) {
         destination[i] = s_buffer[i];
     }
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     he36_scan_timing_add(&g_he36_scan_timings.copying,
                          HE36_SYSTICK->CNT_L - copy_start);
 #endif
