@@ -418,10 +418,11 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_usbd}" "${_usbd_patch}")
             file(MAKE_DIRECTORY "${_usbd_dir}")
             execute_process(COMMAND "${Python3_EXECUTABLE}" -c
-                "from pathlib import Path; import sys; folder, src = map(Path, sys.argv[1:]); (folder / src.name).write_bytes(src.read_bytes().replace(bytes((13, 10)), bytes((10,))))"
-                "${_usbd_dir}" "${_usbd}" COMMAND_ERROR_IS_FATAL ANY)
+                "from pathlib import Path; import sys; folder, *inputs = map(Path, sys.argv[1:]); [(folder / p.name).write_bytes(p.read_bytes().replace(bytes((13, 10)), bytes((10,)))) for p in inputs]"
+                "${_usbd_dir}" "${_usbd}" "${_usbd_patch}" COMMAND_ERROR_IS_FATAL ANY)
             execute_process(COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply --no-index
-                "${_usbd_patch}" WORKING_DIRECTORY "${_usbd_dir}" COMMAND_ERROR_IS_FATAL ANY)
+                "${_usbd_dir}/tinyusb-usbd-one-event.patch"
+                WORKING_DIRECTORY "${_usbd_dir}" COMMAND_ERROR_IS_FATAL ANY)
             list(REMOVE_ITEM _hmk_tusb_sources "${_usbd}")
             list(APPEND _hmk_tusb_sources "${_usbd_dir}/usbd.c")
         endif()
