@@ -457,7 +457,8 @@ int main(void)
     he36_usb_session_begin((uint8_t)(g_he36_mailbox.boot_reboots & 0xFFu));
 
     kbd_stage(9u);
-    s_sensor_ok = (he36_sensor_init() == 0) ? 1 : 0;
+    s_sensor_ok = (he36_sensor_init(HE36_SENSOR_ADC_SAMPLE_CODE,
+                                   HE36_SENSOR_SETTLE_US) == 0) ? 1 : 0;
     if (!s_sensor_ok) {
         he36_mailbox_log(&g_he36_mailbox, "sensor init failed");
     }

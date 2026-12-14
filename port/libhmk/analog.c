@@ -22,13 +22,21 @@
 #include "he36_analog.h"
 #include "layout.h"
 #include "matrix.h"
-#ifdef HE36_PERSISTENT_SETTINGS
-#include "he36_settings.h"
-#endif
 #include "he36_platform.h"
+#include "he36_adc.h"
 #include "he36_mailbox.h"
 #include "he36_iwdg.h"
 #include "he36_sensor.h"
+#ifdef HE36_PER_KEY_CALIBRATION
+#include "he36_calibration.h"
+#endif
+#ifdef HE36_SCAN_DIAGNOSTICS
+#include "he36_scan_telemetry.h"
+#include "he36_regs.h"
+#endif
+#ifdef HE36_PERSISTENT_SETTINGS
+#include "he36_settings.h"
+#endif
 #include "he36_usb_hs.h"
 #include "he36_usb_session.h"
 
@@ -68,10 +76,13 @@ _Static_assert(M_ARRAY_SIZE(mux_input_matrix) == (1 << ADC_NUM_MUX_SELECT_PINS),
                "ADC_MUX_INPUT_MATRIX must have one row per select code");
 
 static volatile uint16_t adc_values[NUM_KEYS];
+#if HE36_RGB_DIAGNOSTIC || !defined(HE36_RGB_SMOOTH_30FPS)
 static uint32_t s_last_led_refresh_ms;
+#endif
 static uint32_t s_last_mailbox_ms;
 static int s_usb_pump_installed;
 static int s_usb_session_started;
+static int s_sensor_failed;
 static uint32_t s_iwdg_retry_ms;
 static uint32_t s_scan_window_ms;
 static uint32_t s_scan_window_seq;
@@ -88,6 +99,134 @@ void he36_scan_stats_command(uint8_t response[64])
     response[9] = eeconfig->current_profile == HE36_FIFTH_PROFILE && he36_saved_fifth_profile;
 #endif
 }
+
+#ifdef HE36_FOUNDATION_APP
+#ifdef HE36_SCAN_DIAGNOSTICS
+_Static_assert(sizeof(he36_scan_perf_t) == 48u, "scan diagnostic response layout changed");
+#endif
+
+void he36_scan_diagnostics_command(uint8_t response[64])
+{
+    memset(response, 0, 64);
+    response[0] = HE36_COMMAND_SCAN_DIAGNOSTICS;
+    response[1] = 1u; /* response layout version */
+    response[2] = he36_sensor_active_sample_code();
+    const uint16_t settle_us = he36_sensor_active_settle_us();
+    memcpy(response + 3u, &settle_us, sizeof(settle_us));
+    const uint32_t adc_hz = he36_adc_clock_hz();
+    const uint32_t tick_hz = he36_tick_hz();
+    memcpy(response + 5u, &adc_hz, sizeof(adc_hz));
+    memcpy(response + 9u, &tick_hz, sizeof(tick_hz));
+#ifdef HE36_SCAN_DIAGNOSTICS
+    memcpy(response + 13u, &g_he36_scan_perf, sizeof(g_he36_scan_perf));
+#endif
+    response[61] = he36_sensor_processing_available() ? 0u : 1u;
+#ifdef HE36_FAST_SCAN
+    response[62] = 1u;
+#endif
+#ifdef HE36_SCAN_DIAGNOSTICS
+    response[63] = 1u;
+#endif
+    /* Saved tuning is returned separately by the read-only 0x9E query. */
+}
+
+#ifdef HE36_SCAN_DIAGNOSTICS
+void he36_scan_telemetry_command(const uint8_t request[64], uint8_t response[64])
+{
+    uint32_t words[15] = {0};
+    const uint8_t page = request[1];
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    /* One coherent page even if acquisition is running in the DMA ISR. */
+    uint32_t irq;
+    const uint32_t irq_mask = 0x88u;
+    __asm__ volatile("csrrc %0,0x800,%1" : "=r"(irq) : "r"(irq_mask) : "memory");
+#endif
+    switch (page) {
+    case 0:
+#ifdef HE36_ADC_TIMER_TRIGGERED
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+        words[0] = 2u;
+#else
+        words[0] = 1u;
+#endif
+        words[1] = he36_adc_trigger_hz();
+        words[2] = he36_adc_timer_clock_hz();
+        words[3] = HE36_TIM4->PSC;
+        words[4] = HE36_TIM4->ATRLR;
+        words[5] = HE36_TIM4->CH4CVR;
+        words[6] = HE36_TIM4->CTLR1;
+        words[7] = HE36_TIM4->CHCTLR2;
+        words[8] = HE36_TIM4->CCER;
+#endif
+        words[9] = HE36_ADC1->CTLR1;
+        words[10] = HE36_ADC1->CTLR2;
+        words[11] = g_he36_scan.errors;
+        words[12] = he36_adc_errors_live();
+        words[13] = he36_tick_hz();
+        words[14] = g_he36_scan_counters.bank_target_overruns;
+        break;
+    case 1:
+        words[0] = HE36_SYSTICK->CNT_L;
+        /* The first fourteen counters occupy the rest of this page. */
+        memcpy(words + 1, &g_he36_scan_counters, 14u * sizeof(uint32_t));
+        words[12] += g_he36_scan_counters.consumer_resync_drops;
+        break;
+    case 2:
+    case 3:
+    case 4: {
+        /* Five count/total/max triples per page, with zero padding on page 4. */
+        const size_t offset = (page - 2u) * sizeof(words);
+        const size_t left = sizeof(g_he36_scan_timings) - offset;
+        memcpy(words, (const uint8_t *)&g_he36_scan_timings + offset,
+               left < sizeof(words) ? left : sizeof(words));
+        if (page == 4u) {
+            words[3] = g_he36_scan_counters.settings_pauses;
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+            words[4] = irq;
+            words[5] = (HE36_PFIC->ISR[HE36_IRQ_DMA1_CH1 >> 5] >>
+                        (HE36_IRQ_DMA1_CH1 & 31u)) & 1u;
+#endif
+        }
+        break;
+    }
+    case 5: {
+        const he36_adc_failure_record_t *first = he36_adc_failure_get();
+        if (first != NULL) {
+            words[0] = first->reason;
+            words[1] = first->completed_banks;
+            words[2] = first->dma_intfr;
+            words[3] = first->dma_cntr;
+            words[4] = first->dma_cfgr;
+            words[5] = first->tim4_intfr;
+        }
+        words[6] = HE36_DMA1->INTFR & 0x0fu;
+        words[7] = HE36_DMA1_CH1->CNTR;
+        words[8] = HE36_DMA1_CH1->CFGR;
+        const unsigned dma = HE36_IRQ_DMA1_CH1;
+        const unsigned usb = HE36_IRQ_USBHS;
+        const uint32_t dma_line = 1u << (dma & 31u);
+        const uint32_t usb_line = 1u << (usb & 31u);
+        words[9] = (HE36_PFIC->ISR[dma >> 5] & dma_line) != 0u;
+        words[10] = (HE36_PFIC->IPR[dma >> 5] & dma_line) != 0u;
+        words[11] = (HE36_PFIC->IACTR[dma >> 5] & dma_line) != 0u;
+        words[12] = HE36_PFIC->IPRIOR[dma];
+        words[13] = (HE36_PFIC->IACTR[usb >> 5] & usb_line) != 0u;
+        words[14] = HE36_PFIC->IPRIOR[usb];
+        break;
+    }
+    default: break;
+    }
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    __asm__ volatile("csrs 0x800,%0" :: "r"(irq & irq_mask) : "memory");
+#endif
+    response[0] = HE36_COMMAND_SCAN_TELEMETRY;
+    response[1] = 1u;
+    response[2] = page;
+    response[3] = page <= 5u ? 0u : 1u;
+    memcpy(response + 4, words, sizeof(words));
+}
+#endif
+#endif
 
 #define HE36_LIBHMK_LED_REFRESH_MS 2000u
 
@@ -127,8 +266,40 @@ static void analog_verify_config(void)
 static void analog_publish(void);
 void he36_analog_scan(void)
 {
-    if (he36_sensor_poll() == 1) {
+    const uint32_t errors = g_he36_scan.errors;
+    const int result = he36_sensor_poll();
+#ifdef HE36_PER_KEY_CALIBRATION
+    if (g_he36_scan.errors != errors || (result < 0 && !s_sensor_failed))
+        he36_cal_discontinue();
+#endif
+    if (g_he36_scan.errors != errors && result >= 0) {
+        layout_release_inputs();
+    }
+    if (result == 1) {
+#ifdef HE36_SCAN_DIAGNOSTICS
+        const uint32_t start = HE36_SYSTICK->CNT_L;
+#endif
         analog_publish();
+#if defined(HE36_SCAN_DIAGNOSTICS) && defined(HE36_RGB_EFFECTS)
+        g_he36_scan_counters.processed_banks++;
+        if (he36_sensor_last_bank() == HE36_BANK_COUNT - 1u) {
+            g_he36_scan_counters.processed_matrices++;
+        }
+        he36_scan_timing_add(&g_he36_scan_timings.foreground_processing,
+                             HE36_SYSTICK->CNT_L - start);
+#elif defined(HE36_SCAN_DIAGNOSTICS)
+        (void)start;
+#endif
+    } else if (result < 0 && !s_sensor_failed) {
+        s_sensor_failed = 1;
+        layout_input_fault();
+#ifdef HE36_USB_REMOTE_WAKEUP
+        he36_usb_wake_input_invalidated();
+#endif
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
+        he36_lighting_clear_held();
+#endif
+        he36_mailbox_log(&g_he36_mailbox, "analog: ADC acquisition failed");
     }
 }
 
@@ -141,6 +312,10 @@ static void analog_publish(void)
     }
 
 #ifdef HE36_RGB_EFFECTS
+#ifdef HE36_PER_KEY_CALIBRATION
+    if (!he36_cal_bank(he36_sensor_last_generation()))
+        return;
+#endif
     const unsigned first = bank * HE36_COLUMN_COUNT;
     for (unsigned slot = 0; slot < HE36_COLUMN_COUNT; ++slot) {
         adc_values[first + slot] = g_he36_scan.raw[first + slot];
@@ -164,13 +339,50 @@ void analog_init(void)
 {
     g_he36_mailbox.boot_stage = 4u;
 
+#if defined(HE36_RGB_EFFECTS) && defined(HE36_PERSISTENT_SETTINGS)
+    he36_adc_tuning_init();
+#endif
     for (unsigned i = 0; i < NUM_KEYS; i++) {
         adc_values[i] = 0u;
     }
 
-    if (he36_sensor_init() != 0) {
-        board_error_handler();
+#ifdef HE36_DIAGNOSTIC_FIXED_ADC_TUNING
+    /* Keep saved 0x9E values intact while applying this image's explicit
+     * experimental point; 0x9F reports the active rather than saved tuning. */
+    const he36_adc_tuning_t tuning = he36_adc_tuning_fixed_diagnostic();
+#else
+    const he36_adc_tuning_t tuning = he36_adc_tuning_get();
+#endif
+    if (!he36_sensor_tuning_valid(tuning.sample_code, tuning.settle_us)) {
+        he36_board_error_handler("analog: invalid ADC tuning; range 0-7/1-500us");
     }
+    he36_adc_failure_clear();
+    s_sensor_failed = 0;
+    if (he36_sensor_init(tuning.sample_code, tuning.settle_us) != 0) {
+        s_sensor_failed = 1;
+        he36_mailbox_log(&g_he36_mailbox, "analog: sensor init failed");
+    }
+#ifdef HE36_PER_KEY_CALIBRATION
+    /* Serialize wiring explicitly so signatures cannot depend on padding. */
+    uint8_t wiring[HE36_COLUMN_COUNT + 2u * HE36_BANK_COUNT + 2u];
+    for (unsigned rank = 0; rank < HE36_COLUMN_COUNT; ++rank)
+        wiring[rank] = he36_scan_channels[rank];
+    for (unsigned bank = 0; bank < HE36_BANK_COUNT; ++bank) {
+        wiring[HE36_COLUMN_COUNT + 2u * bank] = (uint8_t)he36_bank_pins[bank].port;
+        wiring[HE36_COLUMN_COUNT + 2u * bank + 1u] = he36_bank_pins[bank].pin;
+    }
+    wiring[sizeof(wiring) - 2u] = ADC_RESOLUTION;
+    wiring[sizeof(wiring) - 1u] = 1u; /* Inverted logical coordinate. */
+    const uint32_t clock = he36_adc_clock_hz();
+    const uint8_t sample_config[] = {tuning.sample_code, (uint8_t)tuning.settle_us,
+        (uint8_t)(tuning.settle_us >> 8), (uint8_t)clock, (uint8_t)(clock >> 8),
+        (uint8_t)(clock >> 16), (uint8_t)(clock >> 24)};
+    he36_cal_init(eeconfig->calibration.initial_rest_value,
+                  eeconfig->calibration.initial_bottom_out_threshold,
+                  eeconfig->bottom_out_threshold,
+                  he36_crc32(wiring, sizeof(wiring)),
+                  he36_crc32(sample_config, sizeof(sample_config)), he36_millis());
+#endif
     g_he36_mailbox.boot_stage = 5u;
     analog_verify_config();
 
@@ -183,12 +395,17 @@ void analog_init(void)
      */
     const uint32_t start_ms = he36_millis();
 
-    while (g_he36_scan.seq == 0u) {
+    while (g_he36_scan.seq == 0u && !s_sensor_failed) {
         if ((uint32_t)(he36_millis() - start_ms) > HE36_ANALOG_START_MS) {
+            he36_adc_failure_report(HE36_ADC_FAIL_ANALOG_START_TIMEOUT);
+            s_sensor_failed = 1;
             he36_mailbox_log(&g_he36_mailbox, "analog: no sample in 100 ms");
-            board_error_handler();
+            break;
         }
         he36_analog_scan();
+    }
+    if (s_sensor_failed) {
+        layout_input_fault();
     }
     he36_usb_polling_init();
     s_scan_window_ms = he36_millis();
@@ -305,14 +522,18 @@ void analog_task(void)
 
     he36_usb_service();
 #ifdef HE36_RGB_EFFECTS
-    he36_analog_scan();
+    if (!s_sensor_failed) {
+        he36_analog_scan();
+    }
 #endif
 #ifdef HE36_PERSISTENT_SETTINGS
     he36_settings_task();
 #endif
     const uint32_t now = he36_millis();
     he36_mailbox_publish(now);
+#ifndef HE36_DIAGNOSTIC_SKIP_RGB_RENDER
     he36_led_config_task(eeconfig->current_profile, layout_get_current_layer());
+#endif
 
     const uint32_t scan_elapsed = now - s_scan_window_ms;
     if (scan_elapsed >= 1000u) {
@@ -332,7 +553,7 @@ void analog_task(void)
         he36_led_set_bar(bar, HE36_LED_BAR_COUNT);
         he36_led_show();
     }
-#else
+#elif !defined(HE36_RGB_SMOOTH_30FPS)
     if ((uint32_t)(now - s_last_led_refresh_ms) >= HE36_LIBHMK_LED_REFRESH_MS) {
         s_last_led_refresh_ms = now;
         he36_led_show(); /* unchanged idle keys / solid-red bar, queued only */
@@ -344,7 +565,9 @@ void analog_task(void)
 #ifndef HE36_RGB_EFFECTS
     /* One bank per call: publish only when the sensor driver completed a new
      * bank; a zero return means the current DMA pass is still in flight. */
-    he36_analog_scan();
+    if (!s_sensor_failed) {
+        he36_analog_scan();
+    }
 #endif
 }
 

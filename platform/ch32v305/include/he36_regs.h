@@ -200,9 +200,16 @@ typedef struct {
 #define HE36_RCC_APB2_GPIOBEN (1u << 3)
 #define HE36_RCC_APB2_GPIOCEN (1u << 4)
 #define HE36_RCC_APB2_ADC1EN  (1u << 9)
+#define HE36_RCC_APB2_ADC1RST (1u << 9)
+#define HE36_RCC_APB2RST_MASK (0x1FFFu)
+#define HE36_RCC_APB2RST_ADC1 HE36_RCC_APB2_ADC1RST
 #define HE36_RCC_APB2_TIM1EN  (1u << 11)
 #define HE36_RCC_APB2_SPI1EN  (1u << 12)
 #define HE36_RCC_APB1_TIM3EN  (1u << 1)
+#define HE36_RCC_APB1_TIM3RST (1u << 1)
+#define HE36_RCC_APB1_SPI2RST (1u << 14)
+#define HE36_RCC_APB1_TIM6EN  (1u << 4)
+#define HE36_RCC_APB1_TIM4EN  (1u << 2)
 #define HE36_RCC_APB1_SPI2EN  (1u << 14)
 #define HE36_RCC_AHB_DMA1EN   (1u << 0)
 #define HE36_RCC_AHB_USBHSEN  (1u << 11)
@@ -278,10 +285,20 @@ typedef struct {
 #define HE36_ADC_CTLR2_CAL     (1u << 2)
 #define HE36_ADC_CTLR2_RSTCAL  (1u << 3)
 #define HE36_ADC_CTLR2_DMA     (1u << 8)
+#define HE36_ADC_CTLR2_EXTSEL_MASK (7u << 17)
+#define HE36_ADC_CTLR2_EXTSEL_T4_CC4 0x000A0000u
+#define HE36_ADC_CTLR2_EXTTRIG  (1u << 20)
 #define HE36_ADC_CTLR2_ALIGN   (1u << 11)
 #define HE36_ADC_CTLR2_SWSTART (1u << 22)
 
-/* Sample time codes: 0=1.5 .. 7=239.5 ADC clock cycles (RM table). */
+/* Sample time codes from the CH32V30x ADC table. */
+#define HE36_ADC_SMP_1_5   0u
+#define HE36_ADC_SMP_7_5   1u
+#define HE36_ADC_SMP_13_5  2u
+#define HE36_ADC_SMP_28_5  3u
+#define HE36_ADC_SMP_41_5  4u
+#define HE36_ADC_SMP_55_5  5u
+#define HE36_ADC_SMP_71_5  6u
 #define HE36_ADC_SMP_239_5 7u
 
 #define HE36_ADC_RSQR1_L(n) (((uint32_t)(n) & 0xFu) << 20)
@@ -316,6 +333,8 @@ typedef struct {
 
 #define HE36_DMA_CFGR_EN        (1u << 0)
 #define HE36_DMA_CFGR_TCIE      (1u << 1)
+#define HE36_DMA_CFGR_HTIE      (1u << 2)
+#define HE36_DMA_CFGR_TEIE      (1u << 3)
 #define HE36_DMA_CFGR_DIR       (1u << 4) /* 0: peripheral -> memory */
 #define HE36_DMA_CFGR_PL_LOW    (0u << 12)
 #define HE36_DMA_CFGR_PL_MEDIUM (1u << 12)
@@ -351,10 +370,17 @@ typedef struct {
 } he36_tim_regs_t;
 #define HE36_TIM1 ((he36_tim_regs_t *)0x40012C00u)
 #define HE36_TIM3 ((he36_tim_regs_t *)0x40000400u)
+#define HE36_TIM4 ((he36_tim_regs_t *)0x40000800u)
+#define HE36_TIM6 ((he36_tim_regs_t *)0x40001000u)
 _Static_assert(offsetof(he36_tim_regs_t, CH2CVR) == 0x38u, "TIM CH2 offset");
 _Static_assert(offsetof(he36_tim_regs_t, CH3CVR) == 0x3Cu, "TIM CH3 offset");
 _Static_assert(offsetof(he36_tim_regs_t, BDTR) == 0x44u, "TIM BDTR offset");
 #define HE36_TIM_CEN (1u << 0)
+#define HE36_TIM_TRGO_OC4REF (7u << 4)
+#define HE36_TIM_OPM (1u << 3)
+#define HE36_TIM_OC4_MODE_MASK (7u << 12)
+#define HE36_TIM_OC4_PWM2 (7u << 12)
+#define HE36_TIM_CC4E (1u << 12)
 #define HE36_TIM_ARPE (1u << 7)
 #define HE36_TIM_UDE (1u << 8)
 #define HE36_TIM_UG (1u << 0)
@@ -431,7 +457,9 @@ typedef struct {
 
 /* ---------------- interrupt helpers ----------------------------------- */
 /* PFIC IENR/IRER: one bit per IRQn, 32 per word. IRQn 83 is USBFS, 85 USBHS. */
+#define HE36_IRQ_DMA1_CH1 27u
 #define HE36_IRQ_USBFS 83u
+#define HE36_IRQ_TIM6 70u
 #define HE36_IRQ_USBHS 85u
 
 static inline void he36_irq_enable(unsigned irq)

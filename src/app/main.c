@@ -81,7 +81,7 @@ int main(void)
 
     run_selftest();
 
-    if (he36_sensor_init() != 0) {
+    if (he36_sensor_init(HE36_SENSOR_ADC_SAMPLE_CODE, HE36_SENSOR_SETTLE_US) != 0) {
         he36_diag_printf("sensor: init FAILED\n");
         he36_mailbox_log(&g_he36_mailbox, "sensor init failed");
         he36_mailbox_update();

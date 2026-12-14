@@ -12,6 +12,7 @@
 #include "he36_platform.h"
 
 static uint32_t s_ticks_per_us = 18u;
+static uint32_t s_ticks_per_ms = 18000u;
 
 uint64_t he36_ticks(void)
 {
@@ -34,6 +35,10 @@ void he36_tick_init(void)
     if (s_ticks_per_us == 0u) {
         s_ticks_per_us = 1u;
     }
+    s_ticks_per_ms = SystemCoreClock / 8000u;
+    if (s_ticks_per_ms == 0u) {
+        s_ticks_per_ms = 1u;
+    }
 
     HE36_SYSTICK->CTLR = 0u; /* stopped, prescaler = HCLK/8 */
     HE36_SYSTICK->CNT_L = 0u;
@@ -42,7 +47,8 @@ void he36_tick_init(void)
 }
 
 uint64_t he36_micros(void) { return he36_ticks() / (uint64_t)s_ticks_per_us; }
-uint32_t he36_millis(void) { return (uint32_t)(he36_micros() / 1000u); }
+uint32_t he36_millis(void) { return (uint32_t)(he36_ticks() / (uint64_t)s_ticks_per_ms); }
+uint32_t he36_tick_hz(void) { return s_ticks_per_us * 1000000u; }
 
 static he36_pump_fn s_pump;
 

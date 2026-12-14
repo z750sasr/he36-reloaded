@@ -191,7 +191,9 @@ def render_keymap(table):
     return text
 
 
-def render_metadata(table, persistent=False, foundation=False, rgb_effects=False):
+def render_metadata(table, persistent=False, foundation=False, rgb_effects=False,
+                    rgb_brightness_experiment=False, transport_diagnostics=False,
+                    usb_status_pages=False, lighting_policy=False):
     profiles = [default_keymaps(table)[:3] for _ in range(5 if rgb_effects else 4)]
     metadata = {
         "name": "HE36",
@@ -217,12 +219,23 @@ def render_metadata(table, persistent=False, foundation=False, rgb_effects=False
     if persistent:
         metadata["he36PersistentSettings"] = True
         metadata["he36UsbPolling"] = True
+    if persistent and foundation and rgb_effects:
+        metadata["he36AdcTuning"] = True
     if foundation:
         metadata["he36Foundation"] = True
     if rgb_effects:
         metadata["he36RgbEffects"] = True
         metadata["he36ProfileNames"] = True
         metadata["he36LightbarHalfSpeed"] = True
+        if usb_status_pages:
+            metadata["he36UsbStatusPages"] = True
+        if lighting_policy:
+            metadata["he36LightingPolicy"] = True
+        if transport_diagnostics:
+            metadata["he36TransportDiagnostics"] = True
+        if rgb_brightness_experiment:
+            metadata["he36RgbBrightnessExperiment"] = True
+            metadata["he36RgbBrightnessPersistent"] = True
         metadata["he36InputSuppression"] = True
         metadata["he36RainbowEffects"] = True
         metadata["he36RgbFx"] = True
@@ -270,12 +283,20 @@ def main():
                         help="generate metadata for the opt-in persistent build")
     parser.add_argument("--foundation", action="store_true")
     parser.add_argument("--rgb-effects", action="store_true")
+    parser.add_argument("--rgb-brightness-experiment", action="store_true")
+    parser.add_argument("--transport-diagnostics", action="store_true")
+    parser.add_argument("--usb-status-pages", action="store_true")
+    parser.add_argument("--lighting-policy", action="store_true")
     args = parser.parse_args()
 
     table = parse_table()
     if args.persistent_metadata:
         text, _, _ = render_metadata(table, persistent=True, foundation=args.foundation,
-                                     rgb_effects=args.rgb_effects)
+                                     rgb_effects=args.rgb_effects,
+                                     rgb_brightness_experiment=args.rgb_brightness_experiment,
+                                     transport_diagnostics=args.transport_diagnostics,
+                                     usb_status_pages=args.usb_status_pages,
+                                     lighting_policy=args.lighting_policy)
         args.persistent_metadata.parent.mkdir(parents=True, exist_ok=True)
         args.persistent_metadata.write_text(text, encoding="utf-8")
         return

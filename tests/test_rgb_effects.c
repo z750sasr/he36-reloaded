@@ -11,6 +11,7 @@
 #include "he36_platform.h"
 #include "he36_settings.h"
 #include "he36_settings_journal.h"
+#include "he36_sensor.h"
 #include "advanced_keys.h"
 #include "deferred_actions.h"
 #include "hardware/hardware.h"
@@ -19,6 +20,9 @@
 #include "layout.h"
 #include "matrix.h"
 #include "xinput.h"
+#ifdef HE36_RGB_SMOOTH_30FPS
+#include "he36_calibration.h"
+#endif
 
 const uint32_t __rgb_lma[128] = {0x12345678u, [64] = 0x76543210u};
 static uint8_t s_flash[sizeof(__rgb_lma)];
@@ -28,6 +32,17 @@ static uint32_t s_reset_flags;
 static uint8_t s_settings_flash[HE36_SETTINGS_FLASH_END - HE36_SETTINGS_FLASH_START];
 static unsigned s_settings_writes, s_settings_fail_at;
 static he36_led_rgb_t s_keys[HE36_LED_KEY_COUNT], s_bar[HE36_LED_BAR_COUNT];
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+static unsigned s_test_caps[2];
+unsigned he36_led_cap_step(unsigned zone) { return s_test_caps[zone]; }
+int he36_led_set_cap_step(unsigned zone, unsigned step)
+{
+    if (zone > HE36_LED_BAR || step >= HE36_LED_CAP_STEPS)
+        return 0;
+    s_test_caps[zone] = step;
+    return 1;
+}
+#endif
 key_state_t key_matrix[NUM_KEYS];
 static uint8_t s_last_hid_keycode;
 
@@ -36,10 +51,16 @@ void advanced_key_clear(void) {}
 void advanced_key_process(const advanced_key_event_t *event) { (void)event; }
 void advanced_key_tick(bool pressed) { (void)pressed; }
 void deferred_action_process(void) {}
+void deferred_action_init(void) {}
 void hid_keycode_add(uint8_t keycode) { s_last_hid_keycode = keycode; }
 void hid_keycode_remove(uint8_t keycode) { (void)keycode; }
 void hid_send_reports(void) {}
-void xinput_process(uint8_t key) { (void)key; }
+void xinput_process(uint8_t key, bool gamepad_layer)
+{ (void)key; (void)gamepad_layer; }
+void xinput_begin_scan(void) {}
+void xinput_clear_input(void) {}
+void matrix_disable_rapid_trigger(uint8_t key, bool disable)
+{ (void)key; (void)disable; }
 uint32_t timer_read(void) { return s_now; }
 void board_enter_bootloader(void) { assert(false); }
 
@@ -63,7 +84,16 @@ int he36_flash_settings_page(uint32_t address, const uint32_t *page)
 
 bool migration_try_migrate(void) { return false; }
 uint64_t he36_micros(void) { return 1000u * (s_now += 3u); }
-int he36_led_clock_change_safe(void) { return 1; }
+static bool s_transport_safe = true;
+int he36_led_clock_change_safe(void) { return s_transport_safe; }
+#ifdef HE36_CALIBRATION_FLASH_WRITES
+static unsigned s_cal_pages;
+static bool s_cal_waiting;
+void he36_sensor_pause(void) {}
+void he36_sensor_resume(void) {}
+bool he36_cal_page_ready(void) { return s_cal_waiting; }
+void he36_cal_page_service(void) { ++s_cal_pages; s_cal_waiting = false; }
+#endif
 
 const void *rgb_address(uintptr_t address)
 {
@@ -89,6 +119,41 @@ int he36_flash_rgb_page(uint32_t address, const uint32_t *page)
 void he36_iwdg_feed(void) {}
 uint32_t he36_iwdg_reset_flags(void) { return s_reset_flags; }
 uint32_t he36_millis(void) { return s_now; }
+#ifdef HE36_RGB_SMOOTH_30FPS
+volatile he36_rgb_frame_stats_t g_he36_rgb_frames[2];
+static bool s_guided;
+uint64_t he36_ticks(void) { return (uint64_t)s_now * 18000u; }
+bool he36_cal_guided(void) { return s_guided; }
+he36_cal_progress_t he36_cal_progress(unsigned key)
+{
+    return key == he36_led_key_order[0] ? HE36_CAL_COMPLETE : HE36_CAL_IDLE;
+}
+void he36_cal_tick(uint32_t now) { (void)now; }
+void he36_cal_pause_observations(void) {}
+#endif
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
+static bool s_host_led_valid, s_caps_indicator;
+static uint8_t s_host_leds;
+bool hid_keyboard_host_leds(uint8_t *leds)
+{
+    if (s_host_led_valid)
+        *leds = s_host_leds;
+    return s_host_led_valid;
+}
+static he36_led_rgb_t s_applied_caps_color;
+void he36_led_set_caps_indicator(bool enabled, he36_led_rgb_t color)
+{
+    s_caps_indicator = enabled;
+    s_applied_caps_color = color;
+}
+#if HE36_COMPAT_STAGE >= 4
+static bool s_zone_allowed[2] = {true, true};
+void he36_led_set_zone_allowed(unsigned zone, bool allowed) { s_zone_allowed[zone] = allowed; }
+bool he36_led_zone_allowed(unsigned zone) { return zone <= HE36_LED_BAR && s_zone_allowed[zone]; }
+#else
+bool he36_led_zone_allowed(unsigned zone) { return zone <= HE36_LED_BAR; }
+#endif
+#endif
 void he36_led_show_keys(void) {}
 void he36_led_show_bar(void) {}
 void he36_led_set_keys(const he36_led_rgb_t *colors, unsigned count)
@@ -118,6 +183,17 @@ static void test_install(void)
     assert(he36_rgb_install() && s_operations == 6u);
 }
 
+static he36_led_rgb_t render_effect(const he36_rgb_settings_t *effect,
+                                    const he36_rgb_pixel_t *pixel, uint32_t ms)
+{
+#ifdef HE36_RGB_SMOOTH_30FPS
+    const he36_rgb_frame_t frame = he36_rgb_prepare(effect, ms);
+    return he36_rgb_effect(effect, pixel, &frame, 100u - effect->dim);
+#else
+    return he36_rgb_effect(effect, pixel, ms);
+#endif
+}
+
 static void test_renderer(void)
 {
     he36_rgb_settings_t effect = {.speed = 3u, .color = {32u, 21u, 8u}};
@@ -127,7 +203,7 @@ static void test_renderer(void)
         int visible = 0;
         for (uint32_t time = 0u; time < 9000u; time += 25u) {
             pixel.origin_age = time % 800u;
-            const he36_led_rgb_t color = he36_rgb_effect(&effect, &pixel, time);
+            const he36_led_rgb_t color = render_effect(&effect, &pixel, time);
             assert(color.r <= 32u && color.g <= 32u && color.b <= 32u);
             visible |= color.r || color.g || color.b;
         }
@@ -135,28 +211,32 @@ static void test_renderer(void)
         assert(visible);
     }
     effect.mode = HE36_RGB_WAVES;
-    const he36_led_rgb_t forward = he36_rgb_effect(&effect, &pixel, 400u);
+    const he36_led_rgb_t forward = render_effect(&effect, &pixel, 400u);
     effect.flags = HE36_RGB_REVERSE;
-    assert(he36_rgb_effect(&effect, &pixel, 400u).r != forward.r);
+    assert(render_effect(&effect, &pixel, 400u).r != forward.r);
     effect.mode = HE36_RGB_RIPPLES;
     pixel.origin_age = UINT16_MAX;
-    assert(he36_rgb_effect(&effect, &pixel, 0u).r == 0u);
+    assert(render_effect(&effect, &pixel, 0u).r == 0u);
     effect.mode = HE36_RGB_SPECTRUM;
     effect.speed = 1u;
     effect.flags = 0u;
-    const he36_led_rgb_t slow = he36_rgb_effect(&effect, &pixel, 100u);
+    const he36_led_rgb_t slow = render_effect(&effect, &pixel, 100u);
     assert(slow.r == 32u && slow.g == 2u && slow.b == 0u);
     effect.mode = HE36_RGB_SINGLE_POINT;
     effect.flags = HE36_RGB_RAINBOW;
-    const he36_led_rgb_t rainbow = he36_rgb_effect(&effect, &pixel, 100u);
+    const he36_led_rgb_t rainbow = render_effect(&effect, &pixel, 100u);
     pixel.x += 120u;
-    const he36_led_rgb_t rainbow_2 = he36_rgb_effect(&effect, &pixel, 100u);
+    const he36_led_rgb_t rainbow_2 = render_effect(&effect, &pixel, 100u);
     assert(memcmp(&rainbow, &rainbow_2, sizeof(rainbow)) != 0);
 }
 
 static void render(uint8_t profile, uint8_t layer)
 {
+#ifdef HE36_RGB_SMOOTH_30FPS
+    s_now += 34u;
+#else
     s_now += 25u;
+#endif
     for (unsigned i = 0u; i < HE36_LED_KEY_COUNT + HE36_LED_BAR_COUNT; ++i) {
         he36_led_config_task(profile, layer);
     }
@@ -191,12 +271,16 @@ static void test_depth_overlays(void)
 
 static void test_adc_window(void)
 {
-    /* 12 us is 216 ticks at a 144 MHz system clock. */
-    assert(!he36_adc_pass_settled(360u, 216u, 12u, 12u));
-    assert(!he36_adc_pass_settled(617u, 216u, 12u, 12u));
-    assert(he36_adc_pass_settled(618u, 216u, 12u, 12u));
-    assert(!he36_adc_pass_settled(720u, 216u, 12u, 8u));
-    assert(he36_adc_pass_settled(738u, 216u, 12u, 8u));
+    /* 12 us is 216 ticks and a 20-cycle rank is 30 ticks at 12/18 MHz. */
+    assert(!he36_adc_pass_settled(360u, 216u, 12u, 12u, 30u));
+    assert(!he36_adc_pass_settled(617u, 216u, 12u, 12u, 30u));
+    assert(he36_adc_pass_settled(618u, 216u, 12u, 12u, 30u));
+    assert(!he36_adc_pass_settled(720u, 216u, 12u, 8u, 30u));
+    assert(he36_adc_pass_settled(738u, 216u, 12u, 8u, 30u));
+
+    /* A 14-cycle rank at the same clocks is 21 ticks and settles earlier. */
+    assert(!he36_adc_pass_settled(500u, 216u, 12u, 12u, 21u));
+    assert(he36_adc_pass_settled(501u, 216u, 12u, 12u, 21u));
 }
 
 static void test_profile(void)
@@ -269,6 +353,75 @@ static void test_profile(void)
     command[12] = 0u; /* old client changes effect fields and preserves its FX */
     assert(he36_led_config_process(command, reply) && !reply[1]);
     assert(reply[13 + HE36_RGB_STATIC] == HE36_RGB_FX_GAUGE);
+}
+
+static void test_adc_tuning_command(void)
+{
+    const he36_adc_tuning_t fixed = he36_adc_tuning_fixed_diagnostic();
+    assert(fixed.sample_code == 1u);
+    assert(fixed.reserved == 0u);
+    assert(fixed.settle_us == 12u);
+    assert(fixed.sample_code <= HE36_SENSOR_ADC_SAMPLE_CODE_MAX);
+    assert(fixed.settle_us >= HE36_SENSOR_SETTLE_MIN_US);
+    assert(fixed.settle_us <= HE36_SENSOR_SETTLE_MAX_US);
+    assert(he36_sensor_tuning_valid(fixed.sample_code, fixed.settle_us));
+    assert(!he36_sensor_tuning_valid(1u, 0u));
+    assert(fixed.settle_us >= HE36_ADC_TUNING_MIN_SETTLE_US);
+    assert(fixed.settle_us <= HE36_ADC_TUNING_MAX_SETTLE_US);
+
+    uint8_t request[64] = {HE36_COMMAND_ADC_TUNING, 0};
+    uint8_t response[64];
+    s_settings_writes = 0u;
+    wear_leveling_init();
+    eeconfig_init();
+    he36_led_config_init(eeconfig->current_profile);
+    he36_adc_tuning_init();
+    const unsigned writes_before_default = s_settings_writes;
+    he36_adc_tuning_t defaults = he36_adc_tuning_get();
+    he36_adc_tuning_process(request, response);
+    assert(s_settings_writes == writes_before_default);
+    assert(response[0] == HE36_COMMAND_ADC_TUNING && response[1] == 0u);
+    assert(response[2] == 0u && response[3] == defaults.sample_code);
+    assert(response[4] == (uint8_t)defaults.settle_us);
+    assert(response[5] == (uint8_t)(defaults.settle_us >> 8));
+
+    request[1] = 2u;
+    he36_adc_tuning_process(request, response);
+    assert(response[1] != 0u);
+    request[1] = 1u;
+    request[2] = 7u;
+    request[3] = 0xf4u;
+    request[4] = 1u; /* 500 us */
+    he36_adc_tuning_process(request, response);
+    assert(response[1] == 0u && response[2] == 1u);
+    assert(response[3] == 7u && response[4] == 0xf4u && response[5] == 1u);
+    assert(he36_settings_journal_status() == HE36_SETTINGS_SAVED);
+    assert(he36_settings_journal_begin() == HE36_SETTINGS_BUSY);
+    for (unsigned i = 0; i < 132u && he36_settings_journal_status() == HE36_SETTINGS_BUSY; ++i) {
+        he36_settings_task();
+    }
+    assert(he36_settings_journal_status() == HE36_SETTINGS_SAVED);
+    wear_leveling_init();
+    eeconfig_init();
+    he36_led_config_init(eeconfig->current_profile);
+    const he36_adc_tuning_t saved = he36_adc_tuning_get();
+    assert(saved.sample_code == 7u && saved.settle_us == 500u);
+
+    request[2] = 8u;
+    he36_adc_tuning_process(request, response);
+    assert(response[1] != 0u);
+    request[2] = 0u;
+    request[3] = 0u;
+    request[4] = 0u; /* Invalid 0-us settle window. */
+    he36_adc_tuning_process(request, response);
+    assert(response[1] != 0u);
+    request[2] = 7u;
+    request[3] = 0xf5u;
+    request[4] = 1u; /* Invalid 501-us settle window. */
+    he36_adc_tuning_process(request, response);
+    assert(response[1] != 0u);
+    assert(he36_adc_tuning_get().sample_code == 7u);
+    assert(he36_adc_tuning_get().settle_us == 500u);
 }
 
 static void make_legacy_record(void)
@@ -439,6 +592,402 @@ static void test_profile_cycle(void)
     cycle_sample(key, 7u, false);
 }
 
+#ifdef HE36_RGB_SMOOTH_30FPS
+static void test_30fps_clock(void)
+{
+    const uint32_t start = UINT32_MAX - 50u;
+    he36_rgb_clock_t clock = {.deadline = start};
+    uint32_t frame = 0;
+    unsigned count = 0;
+    for (uint32_t ms = 0; ms < 60000u; ++ms) {
+        if (!he36_rgb_clock_poll(&clock, start + ms, &frame, 30u))
+            continue;
+        assert(frame == start + ms);
+        assert(ms == 100u * (count / 3u) + 33u * (count % 3u));
+        ++count;
+    }
+    assert(count == 1800u);
+    assert(he36_rgb_clock_poll(&clock, start + 61050u, &frame, 30u) == 32u);
+    assert(frame == start + 61033u);
+    assert(!he36_rgb_clock_poll(&clock, start + 61050u, &frame, 30u));
+}
+
+static void test_lightbar_clock(void)
+{
+    const uint32_t start = UINT32_MAX - 50u;
+    he36_rgb_clock_t bar = {.deadline = start};
+    he36_rgb_clock_t keys = bar;
+    uint32_t frame = 0;
+    unsigned count = 0;
+    for (uint32_t ms = 0; ms < 60000u; ++ms) {
+        const bool key_due = he36_rgb_clock_poll(&keys, start + ms, &frame, 30u) != 0u;
+        if (!he36_rgb_clock_poll(&bar, start + ms, &frame, 60u)) {
+            assert(!key_due);
+            continue;
+        }
+        assert(frame == start + ms);
+        assert(key_due == (count % 2u == 0u));
+        assert(ms == 50u * (count / 3u) + 50u * (count % 3u) / 3u);
+        ++count;
+    }
+    assert(count == 3600u);
+    assert(he36_rgb_clock_poll(&bar, start + 61050u, &frame, 60u) == 64u);
+    assert(frame == start + 61050u);
+    assert(!he36_rgb_clock_poll(&bar, start + 61050u, &frame, 60u));
+}
+
+#ifdef HE36_RGB_LIGHTBAR_60FPS
+static void test_independent_zone_cadence(void)
+{
+    uint8_t response[64];
+    const unsigned profile = 0u;
+    s_now = 0u;
+    he36_led_config_init(profile);
+    uint8_t command[64] = {HE36_COMMAND_RGB_EFFECT, profile, 0u, 1u,
+        HE36_RGB_BREATHING, 5u, 0u, 100u, 32u, 0u, 0u};
+    assert(he36_led_config_process(command, response) && response[1] == 0u);
+    command[2] = 1u;
+    assert(he36_led_config_process(command, response) && response[1] == 0u);
+    const unsigned keys = g_he36_rgb_frames[HE36_LED_KEYS].scheduled;
+    const unsigned bar = g_he36_rgb_frames[HE36_LED_BAR].scheduled;
+    const unsigned key_renders = g_he36_rgb_frames[HE36_LED_KEYS].rendered;
+    const unsigned bar_renders = g_he36_rgb_frames[HE36_LED_BAR].rendered;
+    for (s_now = 0u; s_now < 1000u; ++s_now)
+        for (unsigned i = 0u; i < 4u; ++i)
+            he36_led_config_task(profile, 0u);
+    assert(g_he36_rgb_frames[HE36_LED_KEYS].scheduled - keys == 30u);
+    assert(g_he36_rgb_frames[HE36_LED_BAR].scheduled - bar == 60u);
+    assert(g_he36_rgb_frames[HE36_LED_KEYS].rendered - key_renders == 30u);
+    assert(g_he36_rgb_frames[HE36_LED_BAR].rendered - bar_renders == 60u);
+}
+#endif
+
+static void test_breathing(void)
+{
+    assert(he36_rgb_breathing(0) == 0u);
+    assert(he36_rgb_breathing(32768) == UINT16_MAX);
+    assert(he36_rgb_breathing(UINT16_MAX) == he36_rgb_breathing(1));
+    for (unsigned i = 1; i < 65536u; ++i) {
+        const uint16_t before = he36_rgb_breathing((uint16_t)(i - 1u));
+        const uint16_t now = he36_rgb_breathing((uint16_t)i);
+        assert(i <= 32768u ? now >= before : now <= before);
+        assert(now == he36_rgb_breathing((uint16_t)(0u - i)));
+    }
+    assert(he36_rgb_breathing(256) < 16u);
+    assert(UINT16_MAX - he36_rgb_breathing(32512) < 16u);
+    static const unsigned periods[] = {17067u, 3200u, 2133u, 1600u, 1164u, 5120u};
+    he36_rgb_settings_t effect = {.mode = HE36_RGB_BREATHING, .color = {32, 21, 8}};
+    const he36_rgb_pixel_t pixel = {0};
+    for (unsigned i = 0; i < sizeof(periods) / sizeof(periods[0]); ++i) {
+        effect.speed = i + 1u;
+        const he36_rgb_frame_t peak = he36_rgb_prepare(&effect, (periods[i] + 1u) / 2u);
+        assert(peak.breathing >= 65530u);
+        assert(he36_rgb_prepare(&effect, periods[i]).breathing <= 5u);
+        const he36_led_rgb_t half = he36_rgb_effect(&effect, &pixel, &peak, 50u);
+        assert(half.r == 16u && half.b == 4u);
+        assert(he36_rgb_prepare(&effect, (uint64_t)UINT32_MAX + 1u).breathing ==
+               he36_rgb_prepare(&effect, ((uint64_t)UINT32_MAX + 1u) % 51200u).breathing);
+    }
+}
+
+static void test_shared_frame_and_overlay(void)
+{
+    uint8_t response[64];
+    const unsigned profile = 0u;
+    s_now = 0;
+    he36_led_config_init(profile);
+    uint8_t command[64] = {HE36_COMMAND_RGB_EFFECT, profile, 0u, 1u,
+        HE36_RGB_BREATHING, 5u, 0u, 100u, 32u, 0u, 0u};
+    assert(he36_led_config_process(command, response) && response[1] == 0u);
+    command[2] = 1u;
+    assert(he36_led_config_process(command, response) && response[1] == 0u);
+
+    s_now = 300;
+    const unsigned key_before = g_he36_rgb_frames[HE36_LED_KEYS].rendered;
+    const unsigned bar_before = g_he36_rgb_frames[HE36_LED_BAR].rendered;
+    for (unsigned i = 0; i < HE36_LED_BAR_COUNT; ++i)
+        he36_led_config_task(profile, 0u);
+    assert(g_he36_rgb_frames[HE36_LED_KEYS].rendered == key_before);
+    assert(g_he36_rgb_frames[HE36_LED_BAR].rendered == bar_before + 1u);
+    s_now += 10u; /* The keyboard must still use the bar's original phase. */
+    for (unsigned i = 0; i < HE36_LED_KEY_COUNT; ++i)
+        he36_led_config_task(profile, 0u);
+    for (unsigned i = 0; i < HE36_LED_KEY_COUNT; ++i)
+        assert(memcmp(&s_keys[i], &s_bar[0], sizeof(s_keys[i])) == 0);
+
+    s_guided = true;
+    he36_led_config_task(profile, 0u);
+    assert(s_keys[0].g == 16u && s_keys[1].g == 0u);
+    s_guided = false;
+    render(profile, 0u);
+    assert(s_keys[0].r && s_keys[0].g == 0u);
+    assert(s_bar[0].r == s_keys[0].r);
+}
+#endif
+
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+static void test_saved_caps(void)
+{
+    uint8_t reply[64];
+    uint8_t request[64] = {HE36_COMMAND_RGB_BRIGHTNESS, 1, 0, 0, 0};
+    assert(he36_led_config_process(request, reply));
+    assert(reply[1] == 1 && !reply[2] && reply[3] == 0 && reply[4] == 0);
+    assert(he36_adc_tuning_set(6, 17));
+    request[2] = 1;
+    request[3] = HE36_LED_KEYS;
+    request[4] = 2;
+    assert(he36_led_config_process(request, reply) && !reply[2] && reply[3] == 2);
+    request[3] = HE36_LED_BAR;
+    request[4] = 3;
+    assert(he36_led_config_process(request, reply) && !reply[2] && reply[4] == 3);
+    request[4] = 4;
+    assert(he36_led_config_process(request, reply) && reply[2] && reply[4] == 3);
+    save(HE36_SETTINGS_SAVED);
+
+    memset(he36_led_config_palette(), 0, HE36_LED_PALETTE_SIZE);
+    memset(s_test_caps, 0, sizeof(s_test_caps));
+    wear_leveling_init();
+    eeconfig_init();
+    he36_led_config_init(eeconfig->current_profile);
+    assert(he36_led_cap_step(HE36_LED_KEYS) == 2 && he36_led_cap_step(HE36_LED_BAR) == 3);
+    const he36_adc_tuning_t tuning = he36_adc_tuning_get();
+    assert(tuning.sample_code == 6 && tuning.settle_us == 17);
+}
+#endif
+
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
+static void test_lighting_policy(void)
+{
+    uint8_t request[64] = {HE36_COMMAND_LIGHTING_POLICY, 0, 1};
+    uint8_t response[64];
+    he36_led_config_init(0);
+    assert(he36_led_key_order[HE36_CAPS_LED_CHAIN_INDEX] == 13u);
+    assert(he36_led_config_process(request, response));
+    assert(response[1] == 0u && response[3] == 0u && (response[10] & 15u) == 12u);
+
+    request[1] = 1;
+    request[3] = 2;
+    assert(he36_led_config_process(request, response) && response[1] != 0u);
+    assert(response[3] == 0u);
+    request[3] = 1;
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    he36_led_config_task(0, 0);
+    assert(!s_caps_indicator);
+    s_host_led_valid = true;
+    s_host_leds = 2;
+    he36_led_config_task(0, 0);
+    assert(s_caps_indicator);
+    assert(s_applied_caps_color.r == 32 && s_applied_caps_color.g == 32 &&
+           s_applied_caps_color.b == 32);
+    he36_led_config_task(1, 1);
+    assert(s_caps_indicator);
+    s_guided = true;
+    he36_led_config_task(1, 1);
+    assert(!s_caps_indicator);
+    s_guided = false;
+    he36_led_config_task(1, 1);
+    assert(s_caps_indicator);
+    s_host_leds = 0;
+    he36_led_config_task(1, 1);
+    assert(!s_caps_indicator);
+    s_host_led_valid = false;
+}
+
+#if HE36_COMPAT_STAGE >= 4
+static void test_lighting_timeout(void)
+{
+    const uint32_t start = UINT32_MAX - 50u;
+    s_now = start;
+    he36_led_config_init(0);
+    uint8_t request[64] = {HE36_COMMAND_LIGHTING_POLICY, 1, 1, 1, 0, 1};
+    uint8_t reply[64];
+    assert(he36_led_config_process(request, reply) && reply[1] == 0u);
+    he36_led_config_task(0, 0);
+    s_now = start + 999u;
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_zone_allowed[1]);
+    s_now++;
+    he36_led_config_task(0, 0);
+    assert(!s_zone_allowed[0] && s_zone_allowed[1]);
+    s_host_led_valid = true;
+    s_host_leds = 2;
+    he36_led_config_task(0, 0);
+    assert(!s_zone_allowed[0] && !s_caps_indicator);
+    he36_lighting_physical_edge(35u, false, HE36_LIGHTING_MOTION_ON);
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_caps_indicator);
+    s_now += 6000u;
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0]);
+    he36_lighting_physical_edge(35u, false, HE36_LIGHTING_MOTION_OFF);
+    request[4] = 1;
+    assert(he36_led_config_process(request, reply) && reply[1] == 0u);
+    he36_led_config_task(0, 0);
+    s_now += 1000u;
+    he36_led_config_task(0, 0);
+    assert(!s_zone_allowed[0] && !s_zone_allowed[1]);
+    s_guided = true;
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_zone_allowed[1] && !s_caps_indicator);
+    s_now += 6000u;
+    s_guided = false;
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_zone_allowed[1] && s_caps_indicator);
+    s_now += 1000u;
+    he36_led_config_task(0, 0);
+    assert(!s_zone_allowed[0] && !s_zone_allowed[1]);
+    request[5] = 0;
+    assert(he36_led_config_process(request, reply) && reply[1] == 0u);
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_zone_allowed[1]);
+    s_host_led_valid = false;
+}
+#endif
+#endif
+
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+static void boot_settings(void)
+{
+    memset(he36_led_config_palette(), 0, HE36_LED_PALETTE_SIZE);
+    wear_leveling_init();
+    eeconfig_init();
+    he36_led_config_init(eeconfig->current_profile);
+}
+
+static void test_lighting_persistence(void)
+{
+    memset(s_settings_flash, 0xff, sizeof(s_settings_flash));
+    boot_settings();
+    const uint8_t color[3] = {11, 12, 13};
+    assert(he36_led_config_set_keys(0, 0, 0, 1, color));
+    assert(he36_adc_tuning_set(6, 17));
+    uint8_t *const palette = he36_led_config_palette();
+    const he36_settings_data_t previous = {
+        .config = wl_cache,
+        .config_size = sizeof(eeconfig_t),
+        .lighting = palette,
+        .lighting_size = HE36_LED_ADC_TUNING_PREFIX_SIZE,
+    };
+    assert(!he36_settings_journal_load(&previous));
+    save(HE36_SETTINGS_SAVED);
+    boot_settings();
+    assert(he36_settings_journal_begin() == HE36_SETTINGS_SAVED);
+
+    uint8_t request[64] = {HE36_COMMAND_LIGHTING_POLICY, 0, 1};
+    uint8_t response[64], restored[3];
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(!response[3] && !response[4] && !response[5]);
+    assert(he36_led_config_get_keys(0, 0, 0, 1, restored));
+    assert(memcmp(color, restored, sizeof(color)) == 0);
+    assert(he36_adc_tuning_get().sample_code == 6u && he36_adc_tuning_get().settle_us == 17u);
+
+    request[1] = 1;
+    request[3] = request[4] = 1;
+    request[5] = 0x80;
+    request[6] = 0x51;
+    request[7] = 0x01; /* 86400 seconds */
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    request[5]++;
+    assert(he36_led_config_process(request, response) && response[1] != 0u);
+    save(HE36_SETTINGS_SAVED);
+
+    /* A previous-size reader can still read the retained previous record. */
+    assert(he36_settings_journal_load(&previous));
+    assert(he36_adc_tuning_get().sample_code == 6u && he36_adc_tuning_get().settle_us == 17u);
+    boot_settings();
+    request[1] = 0;
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(response[3] == 1 && response[4] == 1);
+    assert(response[5] == 0x80 && response[6] == 0x51 && response[7] == 1);
+    assert(he36_settings_journal_begin() == HE36_SETTINGS_SAVED);
+
+    /* Seed a previous build's eight-byte policy with the original preferences. */
+    he36_settings_data_t old_lighting = previous;
+    old_lighting.lighting_size = HE36_LED_LIGHTING_PREFIX_SIZE;
+    memset(s_settings_flash, 0xff, sizeof(s_settings_flash));
+    assert(!he36_settings_journal_load(&old_lighting));
+    memcpy(palette + HE36_LED_ADC_TUNING_PREFIX_SIZE,
+           (const uint8_t[]){1, 1, 1, 0, 120, 0, 0, 0}, HE36_LIGHTING_POLICY_SIZE);
+    he36_settings_journal_changed();
+    save(HE36_SETTINGS_SAVED);
+    boot_settings();
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(response[3] == 1u && response[4] == 1u && response[5] == 120u);
+    assert((response[10] & 0x10u) && response[11] == 32u &&
+           response[12] == 32u && response[13] == 32u);
+    assert(he36_settings_journal_begin() == HE36_SETTINGS_SAVED);
+
+    request[1] = 2;
+    request[5] = 120;
+    request[6] = request[7] = 0;
+    request[9] = 5;
+    request[10] = 32;
+    request[11] = 33;
+    assert(he36_led_config_process(request, response) && response[1] != 0u);
+    assert(response[13] == 32u);
+    request[11] = 19;
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(response[11] == 5u && response[12] == 32u && response[13] == 19u);
+    s_host_led_valid = true;
+    s_host_leds = 2;
+    he36_led_config_task(0, 0);
+    assert(s_caps_indicator && s_applied_caps_color.r == 5u &&
+           s_applied_caps_color.g == 32u && s_applied_caps_color.b == 19u);
+    s_host_led_valid = false;
+    request[1] = 1;
+    request[5] = 121;
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(response[11] == 5u && response[12] == 32u && response[13] == 19u);
+    save(HE36_SETTINGS_SAVED);
+    boot_settings();
+    request[1] = 0;
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(response[5] == 121u && response[11] == 5u && response[12] == 32u && response[13] == 19u);
+
+    palette[HE36_LED_LIGHTING_PREFIX_SIZE] = 0xff;
+    he36_settings_journal_changed();
+    save(HE36_SETTINGS_SAVED);
+    boot_settings();
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(response[5] == 121u && response[11] == 32u && response[12] == 32u && response[13] == 32u);
+
+    palette[HE36_LED_ADC_TUNING_PREFIX_SIZE] = 0xff;
+    he36_settings_journal_changed();
+    save(HE36_SETTINGS_SAVED);
+    boot_settings();
+    assert(he36_led_config_process(request, response) && response[1] == 0u);
+    assert(!response[3] && !response[4] && !response[5]);
+    assert(he36_led_config_get_keys(0, 0, 0, 1, restored));
+    assert(memcmp(color, restored, sizeof(color)) == 0);
+    assert(he36_adc_tuning_get().sample_code == 6u && he36_adc_tuning_get().settle_us == 17u);
+    assert(he36_settings_journal_begin() == HE36_SETTINGS_SAVED);
+}
+#endif
+
+#ifdef HE36_CALIBRATION_FLASH_WRITES
+static void test_flash_gate(void)
+{
+    const unsigned writes = s_settings_writes;
+    const unsigned pages = s_cal_pages;
+    s_transport_safe = false;
+    s_cal_waiting = true;
+    he36_settings_journal_changed();
+    assert(he36_settings_journal_begin() == HE36_SETTINGS_BUSY);
+    he36_settings_task();
+    assert(s_settings_writes == writes && s_cal_pages == pages);
+    s_transport_safe = true;
+    for (unsigned i = 0; i < 132u && he36_settings_journal_status() == HE36_SETTINGS_BUSY; ++i)
+        he36_settings_task();
+    assert(he36_settings_journal_status() == HE36_SETTINGS_SAVED && s_settings_writes > writes);
+    s_transport_safe = false;
+    he36_settings_task();
+    assert(s_cal_pages == pages && s_cal_waiting);
+    s_transport_safe = true;
+    he36_settings_task();
+    assert(s_cal_pages == pages + 1u && !s_cal_waiting);
+}
+#endif
+
 int main(void)
 {
     test_install();
@@ -446,8 +995,34 @@ int main(void)
     test_depth_overlays();
     test_adc_window();
     test_profile();
+    memset(s_settings_flash, 0xff, sizeof(s_settings_flash));
+    test_adc_tuning_command();
     test_five_profile_storage();
     test_profile_cycle();
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+    test_saved_caps();
+#endif
+#ifdef HE36_RGB_SMOOTH_30FPS
+    test_30fps_clock();
+    test_lightbar_clock();
+#ifdef HE36_RGB_LIGHTBAR_60FPS
+    test_independent_zone_cadence();
+#endif
+    test_breathing();
+    test_shared_frame_and_overlay();
+#endif
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
+    test_lighting_policy();
+#if HE36_COMPAT_STAGE >= 4
+    test_lighting_timeout();
+#endif
+#endif
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+    test_lighting_persistence();
+#endif
+#ifdef HE36_CALIBRATION_FLASH_WRITES
+    test_flash_gate();
+#endif
     puts("RGB, settings, suppression, and physical profile-cycle checks passed");
     return 0;
 }

@@ -13,7 +13,17 @@
 #ifndef HE36_USB_HS_H
 #define HE36_USB_HS_H
 
+#include <stdbool.h>
 #include <stdint.h>
+
+void he36_usbhs_wake_start(void);
+void he36_usbhs_wake_cancel(void);
+void he36_usbhs_wake_reset(void);
+bool he36_usbhs_wake_active(void);
+uint32_t he36_usbhs_wake_completed(void);
+void he36_usbhs_note_suspend_irq(void);
+bool he36_usbhs_confirm_resume(void);
+uint32_t he36_usbhs_resume_irqs(void);
 
 /*
  * Switch the 48 MHz USBHS clock on. Returns 0 when the crystal is running and
@@ -74,6 +84,10 @@ void he36_usbhs_snapshot(uint32_t out[8]);
 void he36_usbhs_poll(void);
 
 /* IRQn 85 vector; the name comes from the startup table, not from TinyUSB. */
+/* Keep the resident Foundation recovery image independent of this app fix. */
+#if defined(__riscv) && !defined(HE36_RECOVERY_IMAGE)
+__attribute__((interrupt("machine")))
+#endif
 void USBHS_IRQHandler(void);
 
 #endif /* HE36_USB_HS_H */

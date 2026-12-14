@@ -1653,3 +1653,67 @@ Add restart to resident USB recovery and advertise it in INFO. Accept it only
 after verification commits a complete app in the current recovery session.
 Wait for the restart reply to complete before disconnecting USB and resetting.
 
+
+## D-050 - Give DMA1 channel 1 interrupt ownership of one-shot acquisition
+
+The default-off experimental backend shares the finite transaction validator
+with the timer-polled rollback path. DMA1 channel 1 enables TC and TE interrupts.
+The ISR validates an entire twelve-rank sequence, copies the stopped DMA
+buffer, switches banks break-before-make, rearms normal-mode DMA and starts
+the existing TIM4 one-shot. An eight-slot queue with release/acquire ownership
+publishes independent samples to the foreground. Full queues drop the newest
+record and count the loss. The consumer resumes an ordered matrix at bank
+zero after a gap. The journal pauses the scanner around page work and starts
+from a fresh ADC rank-1 transaction after clocks are restored.
+
+The eight slots cover roughly 333 us at 24,000 banks/s. The observed baseline
+maximum foreground service gap was 95.33 us. Queue high-water and overflows
+must be measured separately on the IRQ candidate under USB and RGB load.
+The WCH CH32V30x SDK assigns DMA1 channel 1 to IRQ 27. The vector uses the
+GNU machine-interrupt ABI under the existing QingKe startup configuration.
+[WCH device header](https://raw.githubusercontent.com/openwch/ch32v307/main/EVT/EXAM/SRC/Peripheral/inc/ch32v30x.h)
+[QingKe V4 manual](https://www.wch-ic.com/downloads/QingKeV4_Processor_Manual_PDF.html)
+
+## D-051 - Pair logical input transitions with explicit owners
+
+Physical switches own their press-time actions. Advanced bindings have
+separate output slots for Null Bind, Dynamic Keystroke, Tap-Hold, Toggle
+and each tracked macro press or tap. Deferred actions carry the same slot
+as their destination and can be canceled before it is reused. HID counts
+only distinct acquisitions and publishes a usage until its last owner
+releases it. The most recently activated distinct consumer or system
+usage wins within its report and falls back to an earlier held usage.
+
+A profile change releases prior inputs, cancels deferred actions and
+requires held switches to return to rest before acquiring the new profile's
+actions. Layer changes keep existing physical keyboard and digital
+gamepad ownership until release. USB remount refreshes the host's report
+cache from the current ownership state. An acquisition restart releases
+prior inputs. A terminal acquisition fault keeps input neutral while
+USB/configurator service continues.
+
+Digital XInput buttons are rebuilt from all physical owners each layout pass.
+The existing independent physical gamepad mapping can coexist with an
+advanced binding on the same key. Macro and other advanced output keycodes
+have no XInput encoding in the current protocol. Analog axes retain their
+existing max aggregation and curve handling. XInput uses a separate in-flight
+USB DMA buffer so updating input state cannot overwrite a submitted packet.
+
+## D-052 - Calibrate each physical key in the foreground
+
+Use guarded per-key endpoints and the existing libhmk distance curve. Consume
+only published bank generations and keep slow adaptation out of the acquisition
+interrupt. Guided mode uses the existing input ownership reset and a temporary
+RGB overlay. Keep the calibration journal separate from the profile settings
+layout so those formats and ordinary Foundation application updates retain
+their existing boundaries. The fast-flash writer remains opt-in pending
+on-board write and power-loss qualification.
+[Adaptive Per-Key Calibration](CALIBRATION.md)
+
+## D-053 - Acknowledge keyboard state at transfer completion
+
+Keep one immutable keyboard transfer in flight and credit it as delivered
+only when the foreground TinyUSB callback confirms the bytes. Reset
+transport state at USB session boundaries while preserving logical ownership.
+The opt-in stage retains latest-state delivery and leaves the recovery and
+descriptor paths in place. [USB-P1 report](USB-P1.md)

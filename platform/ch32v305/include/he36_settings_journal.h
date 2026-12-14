@@ -28,6 +28,11 @@ typedef struct {
     uint32_t legacy_config_size;
     uint32_t rgb_lighting_size;
     uint32_t named_lighting_size;
+    uint32_t pre_tuning_lighting_size;
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+    uint32_t adc_tuning_lighting_size;
+    uint32_t lighting_policy_size;
+#endif
     uint32_t *loaded_config_size;
 } he36_settings_data_t;
 

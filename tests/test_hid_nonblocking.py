@@ -50,7 +50,7 @@ class HidNonblockingTests(unittest.TestCase):
         self.assertIn("if (!tud_hid_n_ready(USB_ITF_KEYBOARD))", body)
         self.assertRegex(
             body,
-            r"if\s*\(tud_hid_n_report\(USB_ITF_KEYBOARD,\s*0,.*?\)\)\s*"
+            r"if\s*\(tud_hid_n_report\(USB_ITF_KEYBOARD,\s*0,.*?\)\)\s*\{\s*"
             r"prev_kb_report\s*=\s*\*out;",
         )
 

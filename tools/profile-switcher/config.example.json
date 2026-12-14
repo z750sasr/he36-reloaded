@@ -1,0 +1,13 @@
+{
+  "device": {
+    "vendor_id": "0x1209",
+    "product_id": "0x0001",
+    "usage_page": "0xFFAB",
+    "usage": "0x00AB"
+  },
+  "default_profile": 1,
+  "rules": [
+    { "process": "example-game.exe", "profile": 2 },
+    { "process": "another-app.exe", "profile": 5 }
+  ]
+}

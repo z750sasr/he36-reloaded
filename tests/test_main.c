@@ -6,6 +6,9 @@ int g_he36_failures = 0;
 int main(void)
 {
     test_clock_plan();
+    test_adc_timing();
+    test_adc_sequence();
+    test_adc_transaction();
     test_led();
     test_led_config();
     test_crc32();

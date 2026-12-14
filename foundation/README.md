@@ -29,7 +29,9 @@ firmware. See [the programmer review](../docs/FLASHING.md#programmer-review).
 
 The WCH stub treats sparse HEX as one contiguous erase span. Use the split
 BINs through `foundation/install.ps1 -Probe wchlink://SERIAL` to verify the
-install plan and hashes offline. With an explicitly authorized target and
+install plan and hashes offline. For a reviewed package in another build
+folder, use `-BuildDir build-name` (the LinkE helper remains the reviewed
+`build-foundation` tool). With an explicitly authorized target and
 after reviewing the plan, adding `-Program` uses the LinkE to program and
 read back the four spans in order. The installer stops on the first failure.
 It writes recovery before the reset page and the commit page last. The

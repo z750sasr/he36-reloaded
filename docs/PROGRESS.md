@@ -1,5 +1,19 @@
 # Progress
 
+## ADC timing test candidate — offline implementation
+
+Built `build-adc-testing/artifacts/he36_hmk.bin` from the profile-maintenance Foundation/RGB configuration with experimental ADC sample-code (0–7) and settle-window (1–500 µs) controls. Settings are staged until explicit Save; a manual restart is required to apply them. The configurator also exposes a pause that stops only live per-key ADC snapshots, not firmware sensing or typing. Journal migration preserves the prior palette prefix and upgrades older layouts with a zero-initialized, aligned timing record.
+
+Verification: 62 Python tests, 244,103 C checks, Foundation recovery tests, RGB/settings/suppression/profile-cycle tests and 59 flash-controller checks passed. The firmware ELF/layout validator passed; image size 54,320 bytes, end address `0x0800D530`, below the reserved `0x0801E000` window. hmkconf Svelte/TypeScript check (0 errors/warnings), production build and changed-file Prettier check passed. This candidate has not been installed or measured on hardware; ADC limits and timing behavior remain unqualified. See [FLASHING.md](FLASHING.md#adc-timing-test-candidate-offline-only) for its path and checksum. The hmkconf changes remain local/unpushed because the intended GitHub remote has not been confirmed.
+
+## Windows process profile switcher — offline implementation
+
+Added `tools/profile-switcher`, a small Windows Python utility that checks process names every five seconds, activates the mapped HE36 profile, and returns to its configured default when no rule matches. Rules are ordered for deterministic handling of multiple running applications. The utility opens the raw HID handle only for each check and releases it immediately so the configurator can use the interface between polls. It changes the active profile in RAM and never issues the onboard Save command.
+
+The utility uses HMK command `0x08` to read the current profile and HE36 command `0x9D` to select one. Command `0x9D` is now available in the HE36 libhmk build without requiring RGB effects; the pinned `external/libhmk.patch` carries that change. Build metadata for the current `build-keyboard-priority` configuration reports four profiles. The newly built local artifact contains the command, but the physical keyboard has not been updated or tested. Installation of a compatible image remains subject to the exact-action device authorization rule above.
+
+Fourteen utility tests use fake HID responses and offline config fixtures. These cover config validation, rule priority, report framing, device ambiguity, rejection handling, and avoiding unnecessary or persistent writes. They do not prove Windows HID behavior on the keyboard.
+
 > **This file includes historical deployment notes and programmer output.** It
 > is not authorization for hardware work. All deployment sequences, scripts,
 > measurements, and operator reports below are historical records only; do not
@@ -41,10 +55,13 @@ at its 16 kHz binning rate. Successful transfer cadence and the fast-scan
 rate are still unmeasured. See [USB.md](USB.md#8-khz-keyboard-timing-investigation).
 
 The operator's 32 kHz re-bin also lacks a clear 8 kHz peak. The
-`build-keyboard-priority` candidate passed offline validation with 46 Python
-tests, 243,733 C checks and 59 flash-controller checks. The operator
+`build-keyboard-priority` candidate passed offline validation with 60 Python
+tests, 243,978 C checks and 59 flash-controller checks. The operator
 reported that the scatter persisted after flashing it. A Windows ETW
-capture confirmed HE36 transfers but did not establish bus timing.
+capture confirmed HE36 transfers but did not establish bus timing. A subsequent
+local rebuild added the runtime profile-selection command; its new hash and
+bounds are recorded in [FLASHING.md](FLASHING.md#images-and-erase-bounds). The
+rebuild has not been installed on the keyboard.
 
 ## libhmk HID non-blocking recovery — programmer write accepted; hardware acceptance pending
 
@@ -832,3 +849,90 @@ USB Recovery installed and verified the 53,592-byte application in
 `build-profile-cycle-fix`. Recovery acknowledged its restart command, Windows
 enumerated the normal HID keyboard at `1209:0001`, and the configurator
 reported active profile 4 after reboot.
+
+### Scan throughput experiment
+
+The running no-delay keyboard reported about 5.05 kHz and zero scanner
+errors. The last observed active settings were sample code 1 and 5 us at
+12 MHz ADC and 18 MHz SysTick. See PERFORMANCE.md section 8 for the counter
+window and limits of the measurement. The rollback application, Foundation
+artifacts and matching source archive are in backup/he36-no-delay.
+
+Built a polling-only interleave candidate and continuous, timer-polled and
+one-shot DMA interrupt candidates. The scanbench images use the same 1/5 us
+tuning, preserve watchdog servicing and omit the product workload. All images
+passed layout validation. The IRQ candidate used 18,568 bytes of static SRAM,
+including a 264-byte queue. Its Foundation IRQ27 vector points to the strong
+machine handler, whose disassembly ends in mret. The recovery and reset-stub
+payloads match the archived baseline byte-for-byte.
+
+The host suite passes 68 Python tests, 244,486 core checks, 79 continuous,
+80 timer-polled and 138 IRQ sensor checks, plus the recovery, RGB, settings,
+profile-cycle and 59 flash-controller checks. IRQ tests exercise all bank and
+rank positions, incomplete transfers, dropped records, timeout recovery and
+settings quiesce/restart. The tests do not generate real peripheral IRQs.
+
+The keyboard remains on the running baseline. Candidate USB startup, physical
+key mapping, sensor stability, concurrent RGB, settings reload, IRQ delivery,
+ISR timing, throughput and queue backlog are pending an authorized physical
+test. No result yet establishes 8,000 complete acquired and processed matrices
+per second.
+
+### DMA IRQ input regression
+
+The failure was repeatable near 15.46k banks. A targeted debugger read
+captured a completed 12-sample DMA transaction with TC pending in DMA,
+followed by no new acquired or processed banks. See PERFORMANCE.md section
+9. Three versioned build directories keep the tests isolated.
+
+- build-he36-regression-control uses the timer-polled backend and leaves
+  DMA IRQ and interleaving off. The archived no-delay application is the
+  previously board-tested control.
+- build-he36-irq-usb-return-only changes the application USBHS interrupt
+  return and keeps the failed build's scan configuration. Its acquisition
+  benchmark is byte-identical to the original.
+- build-he36-irq-recovery also adjusts initial IRQ arming and bounds IRQ
+  snapshot verification. The host suite passes 68 Python tests and 174 IRQ
+  scanner checks. Both vector slots point to strong machine handlers that
+  end in MRET. Foundation recovery and reset-stub binaries match the archive.
+
+The corrected images were built and validated offline. Sustained IRQ delivery,
+36 physical key mappings including Space and F5, changing ADC values and
+USB configurator communication remain physical acceptance checks. Scan-rate
+optimization stays paused.
+
+### Phase 1 input ownership
+
+Archived the working heavy-optimization build in
+backup/he36-heavy-optimization-baseline.zip with source dependencies, ELF,
+application, map, CMake configuration and matching Foundation package.
+The build-input-ownership-p0 candidate keeps identical HE36 build options.
+The acquisition code, scanbench, recovery, reset stub, settings metadata
+and HID report descriptors match the baseline.
+
+The P0 host suite runs libhmk's layout, HID, XInput, matrix and advanced-key
+paths with simulated endpoints. It covers duplicate owners, both release
+orders, modifier and mouse button mappings, consumer/system priority,
+shared macro and physical inputs, delayed actions, Rapid Trigger,
+press-time layer bindings, profile changes, disconnect/reconnect and
+neutral reports after a fault. Image validation and the full suite passed.
+Physical key operation, calibration stability under load and end-to-end
+latency remain hardware acceptance items. No candidate was installed.
+
+### Adaptive Per-Key Calibration V1
+
+Archived the P0 application and matching Foundation package before implementation.
+LinkE read back the P0 application and the erased calibration window. It updated
+the older resident recovery only. Independent post-update readback matched all
+15,424 bytes of the packaged recovery and the full pre-update fast array.
+The experimental firmware remains an offline build. Host and target verification
+and the remaining physical qualification are described in
+[Adaptive Per-Key Calibration](CALIBRATION.md).
+
+### USB-P1 completion-aware keyboard transport
+
+Archived the installed Adaptive V1 application and the flash-audit control.
+Foundation recovery entry and read-only INFO passed. The feature-off build
+reproduced the control, and the feature-enabled build passed host and ELF
+checks. P1 awaits operator acceptance before any further transport stage.
+[USB-P1 report](USB-P1.md)

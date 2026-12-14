@@ -7,6 +7,10 @@
 
 #include "he36_iwdg.h"
 #include "he36_regs.h"
+#ifdef HE36_CALIBRATION_FLASH_WRITES
+#include "he36_calibration_journal.h"
+#include "he36_platform.h"
+#endif
 #ifdef HE36_RECOVERY_IMAGE
 #include "he36_recovery.h"
 #endif
@@ -165,6 +169,21 @@ int he36_flash_rgb_page(uint32_t address, const uint32_t *page)
         address % HE36_SETTINGS_PAGE_SIZE != 0u || he36_iwdg_timeout_ms() == 0u) {
         return -1;
     }
+    return settings_page_operation(address, page);
+}
+#endif
+
+#ifdef HE36_CALIBRATION_FLASH_WRITES
+int he36_flash_calibration_page(uint32_t address, const uint32_t *page)
+{
+    const uintptr_t source = (uintptr_t)page;
+    if (!he36_cal_page_address(address) || he36_iwdg_timeout_ms() == 0u ||
+        he36_clock_hz() == 0u || he36_clock_hz() > 144000000u ||
+        (HE36_RCC->CFGR0 & HE36_RCC_CFGR0_HPRE_MASK) != 0u ||
+        (HE36_FLASH->STATR & FLASH_BUSY) != 0u ||
+        (page != NULL && (source % 4u != 0u || source < HE36_SRAM_START ||
+                         source > HE36_SRAM_END - HE36_CAL_PAGE_BYTES)))
+        return -1;
     return settings_page_operation(address, page);
 }
 #endif

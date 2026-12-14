@@ -16,10 +16,23 @@ uint32_t he36_led_timer_hz(uint32_t hclk, uint32_t cfgr0, unsigned apb2)
 
 static uint8_t limit(uint8_t v)
 {
+#ifdef HE36_RGB_SMOOTH_30FPS
+    return he36_led_output_channel(v);
+#else
     unsigned capped = v > HE36_LED_CHANNEL_CAP ? HE36_LED_CHANNEL_CAP : v;
     return (uint8_t)(capped * HE36_LED_LEVEL / 100u);
+#endif
 }
 
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+void he36_led_encode_final_pwm(uint8_t out[24], he36_led_rgb_t color, unsigned order,
+                               uint8_t one_ticks)
+{
+    uint8_t const channels[3] = {
+        order == HE36_LED_RGB ? color.r : color.g,
+        order == HE36_LED_RGB ? color.g : color.r, color.b
+    };
+#else
 void he36_led_encode_pixel(uint8_t out[24], he36_led_rgb_t color,
                            unsigned order, uint8_t one_ticks)
 {
@@ -27,6 +40,7 @@ void he36_led_encode_pixel(uint8_t out[24], he36_led_rgb_t color,
         limit(order == HE36_LED_RGB ? color.r : color.g),
         limit(order == HE36_LED_RGB ? color.g : color.r), limit(color.b)
     };
+#endif
     for (unsigned c = 0u; c < 3u; c++) {
         for (unsigned bit = 0u; bit < 8u; bit++) {
             out[c * 8u + bit] = (channels[c] & (0x80u >> bit)) != 0u
@@ -34,6 +48,70 @@ void he36_led_encode_pixel(uint8_t out[24], he36_led_rgb_t color,
         }
     }
 }
+
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+void he36_led_encode_pixel(uint8_t out[24], he36_led_rgb_t color,
+                           unsigned order, uint8_t one_ticks)
+{
+    he36_led_encode_final_pwm(out, (he36_led_rgb_t){limit(color.r), limit(color.g), limit(color.b)},
+                              order, one_ticks);
+}
+
+_Static_assert(HE36_LED_CHANNEL_CAP == 32, "brightness experiment expects the saved 0..32 palette");
+
+static unsigned palette_channel(uint8_t channel)
+{
+    return channel > HE36_LED_CHANNEL_CAP ? HE36_LED_CHANNEL_CAP : channel;
+}
+
+int he36_led_finalize(he36_led_rgb_t *out, const he36_led_rgb_t *colors,
+                      unsigned count, unsigned step, unsigned overlay_index,
+                      he36_led_rgb_t overlay_color)
+{
+    static const uint8_t caps[] = {32u, 64u, 128u, 255u};
+    if (step >= HE36_LED_CAP_STEPS || !out)
+        return 0;
+    unsigned numerator = caps[step] * HE36_LED_LEVEL;
+    unsigned denominator = 32u * 100u;
+    const bool overlay = colors && overlay_index < count;
+    if (overlay) {
+        overlay_color = (he36_led_rgb_t){
+            limit(overlay_color.r), limit(overlay_color.g), limit(overlay_color.b),
+        };
+    }
+    unsigned total = 0u;
+    /* Each chain keeps its legacy full-white duty budget independently.
+     * Even when the chains are updating at different times their sum is bounded. */
+    if (step && colors) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (!overlay || i != overlay_index)
+                total += palette_channel(colors[i].r) + palette_channel(colors[i].g) +
+                         palette_channel(colors[i].b);
+        }
+        const unsigned reserve = overlay ? overlay_color.r + overlay_color.g + overlay_color.b : 0u;
+        const unsigned budget = count * 3u * HE36_LED_CHANNEL_CAP - reserve;
+        if (total * numerator > budget * denominator) {
+            numerator = budget;
+            denominator = total;
+        }
+    }
+    /* Floor the common multiplier and each output to honor the duty budget. */
+    const uint32_t scale = ((uint32_t)numerator << 16) / denominator;
+    int changed = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const he36_led_rgb_t c = colors ? colors[i] : (he36_led_rgb_t){0};
+        const he36_led_rgb_t next = overlay && i == overlay_index
+            ? overlay_color : (he36_led_rgb_t){
+            (uint8_t)((palette_channel(c.r) * scale) >> 16),
+            (uint8_t)((palette_channel(c.g) * scale) >> 16),
+            (uint8_t)((palette_channel(c.b) * scale) >> 16),
+        };
+        changed |= out[i].r != next.r || out[i].g != next.g || out[i].b != next.b;
+        out[i] = next;
+    }
+    return changed;
+}
+#endif
 
 static void encode_spi_byte(uint8_t out[4], uint8_t value)
 {
@@ -44,6 +122,15 @@ static void encode_spi_byte(uint8_t out[4], uint8_t value)
     out[0] = (uint8_t)(acc >> 24); out[1] = (uint8_t)(acc >> 16);
     out[2] = (uint8_t)(acc >> 8); out[3] = (uint8_t)acc;
 }
+
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+void he36_led_encode_final_spi(uint8_t out[12], he36_led_rgb_t color, unsigned order)
+{
+    encode_spi_byte(&out[0], order == HE36_LED_RGB ? color.r : color.g);
+    encode_spi_byte(&out[4], order == HE36_LED_RGB ? color.g : color.r);
+    encode_spi_byte(&out[8], color.b);
+}
+#endif
 
 void he36_led_encode_spi_pixel(uint8_t out[12], he36_led_rgb_t color, unsigned order)
 {

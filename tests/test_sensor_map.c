@@ -1,11 +1,31 @@
 #include <string.h>
 
 #include "he36_sensor_map.h"
+#include "he36_sensor.h"
+#include "he36_led_map.h"
 #include "test_framework.h"
 
 /* Physical column -> conversion slot, as documented in docs/SENSORS.md. */
 static const uint8_t k_column_to_slot[HE36_COLUMN_COUNT] = {
     6u, 7u, 8u, 9u, 10u, 11u, 5u, 4u, 2u, 3u, 1u, 0u,
+};
+
+static const char *const k_expected_key_names[HE36_KEY_COUNT] = {
+    "ESC", "1", "2", "3", "4", "5", "6", "TAB", "Q", "W", "E", "R",
+    "T", "CAPS", "A", "S", "D", "F", "G", "LSHIFT", "Z", "X", "C", "V",
+    "B", "LCTRL", "FN", "LALT", "SPACE", "GRAVE", "F1", "F2", "F3", "F4", "F5", "F6",
+};
+
+static const uint16_t k_expected_hid[HE36_KEY_COUNT] = {
+    0x29u, 0x1Eu, 0x1Fu, 0x20u, 0x21u, 0x22u, 0x23u, 0x2Bu, 0x14u, 0x1Au, 0x08u, 0x15u,
+    0x17u, 0x39u, 0x04u, 0x16u, 0x07u, 0x09u, 0x0Au, 0xE1u, 0x1Du, 0x1Bu, 0x06u, 0x19u,
+    0x05u, 0xE0u, 0xFFFFu, 0xE2u, 0x2Cu, 0x35u, 0x3Au, 0x3Bu, 0x3Cu, 0x3Du, 0x3Eu, 0x3Fu,
+};
+
+static const uint8_t k_expected_led_key_order[HE36_KEY_COUNT] = {
+    0u, 30u, 31u, 32u, 33u, 34u, 35u, 6u, 5u, 4u, 3u, 2u,
+    1u, 29u, 7u, 8u, 9u, 10u, 11u, 12u, 18u, 17u, 16u, 15u,
+    14u, 13u, 19u, 20u, 21u, 22u, 23u, 24u, 28u, 27u, 26u, 25u,
 };
 
 /* Expected wiring per conversion slot: (port, pin, ADC1 channel). */
@@ -28,6 +48,8 @@ static void test_key_index_and_cell(void)
         uint8_t slot = 0xFFu;
 
         HE36_CHECK(he36_key_cell((uint8_t)key, &bank, &slot));
+        HE36_CHECK(strcmp(he36_key_name[key], k_expected_key_names[key]) == 0);
+        HE36_CHECK_EQ(he36_key_hid[key], k_expected_hid[key]);
         HE36_CHECK_EQ(bank, key / HE36_COLUMN_COUNT);
         HE36_CHECK_EQ(slot, key % HE36_COLUMN_COUNT);
         HE36_CHECK_EQ(he36_key_index(bank, slot), key);
@@ -76,6 +98,10 @@ static void test_matrix(void)
     /* Every key is addressed by exactly one cell of the matrix. */
     for (unsigned key = 0; key < HE36_KEY_COUNT; key++) {
         HE36_CHECK_EQ(seen[key], 1u);
+        const unsigned bank = key / HE36_COLUMN_COUNT;
+        const unsigned slot = key % HE36_COLUMN_COUNT;
+        HE36_CHECK_EQ(he36_mux_matrix[he36_bank_select_code[bank]][slot],
+                      key + 1u);
     }
 }
 
@@ -167,6 +193,7 @@ static void test_banks(void)
 
 static void test_key_names(void)
 {
+    unsigned led_seen[HE36_KEY_COUNT] = {0};
     for (unsigned key = 0; key < HE36_KEY_COUNT; key++) {
         HE36_CHECK(he36_key_name[key] != 0);
         HE36_CHECK(strlen(he36_key_name[key]) > 0u);
@@ -176,6 +203,19 @@ static void test_key_names(void)
             HE36_CHECK(strcmp(he36_key_name[key], he36_key_name[other]) != 0);
             HE36_CHECK(he36_key_hid[key] != he36_key_hid[other]);
         }
+    }
+
+    /* Every RGB chain position remains associated with the canonical legend. */
+    for (unsigned led = 0; led < HE36_KEY_COUNT; ++led) {
+        const uint8_t key = he36_led_key_order[led];
+        HE36_CHECK_EQ(key, k_expected_led_key_order[led]);
+        HE36_CHECK(key < HE36_KEY_COUNT);
+        if (key < HE36_KEY_COUNT) {
+            led_seen[key]++;
+        }
+    }
+    for (unsigned key = 0; key < HE36_KEY_COUNT; ++key) {
+        HE36_CHECK_EQ(led_seen[key], 1u);
     }
 
     /* Spot checks against the operator's key map. */
@@ -225,8 +265,25 @@ static void test_smoothing(void)
     HE36_CHECK_EQ(he36_smooth_u16(value, 4095u), value); /* stable */
 }
 
+static void test_snapshot_retry_gate(void)
+{
+    HE36_CHECK(!he36_sensor_snapshot_retry_allowed(1, 8u, 7u));
+    HE36_CHECK(!he36_sensor_snapshot_retry_allowed(0, 8u, 7u));
+    HE36_CHECK(!he36_sensor_snapshot_retry_allowed(-1, 7u, 7u));
+    HE36_CHECK(he36_sensor_snapshot_retry_allowed(-1, 8u, 7u));
+    HE36_CHECK(he36_sensor_snapshot_retry_allowed(-1, 0u, UINT32_MAX));
+    HE36_CHECK(!he36_sensor_snapshot_retry_allowed(-2, 8u, 7u));
+}
+
 void test_sensor_map(void)
 {
+    /* The former positional diagnostic initializer placed zero in settle_us.
+     * Keep the exact corrected experiment and rejection boundary host-tested. */
+    HE36_CHECK(he36_sensor_tuning_valid(1u, 12u));
+    HE36_CHECK(!he36_sensor_tuning_valid(1u, 0u));
+    HE36_CHECK(!he36_sensor_tuning_valid(8u, 12u));
+    HE36_CHECK(!he36_sensor_tuning_valid(1u, 501u));
+    test_snapshot_retry_gate();
     test_key_index_and_cell();
     test_matrix();
     test_wiring_tables();

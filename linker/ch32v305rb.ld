@@ -34,6 +34,11 @@ __flash_origin     = __image_origin;
 __fast_end         = 0x0801E000;   /* end of usable fast flash for code     */
 __config_start     = 0x0801E000;   /* 8 KiB: settings / calibration records */
 __config_end       = 0x08020000;
+__calibration_start = __config_start;
+__calibration_end   = __config_end;
+ASSERT(__calibration_start % 256 == 0 &&
+       __calibration_end - __calibration_start == 8192,
+       "invalid fast-flash calibration window")
 __slow_flash_start = 0x08020000;
 __slow_flash_end   = 0x08078000;
 PROVIDE(__settings_start = 0x08074000);
@@ -164,6 +169,13 @@ SECTIONS
         _ebss = .;
     } > RAM
 
+    /* First ADC acquisition failure and register snapshot survive soft resets. */
+    .adc_failure (NOLOAD) : {
+        . = ALIGN(4);
+        KEEP(*(.noinit.he36_adc_failure))
+        . = ALIGN(4);
+    } > RAM
+
     /* Live key scan: raw, filtered and rest values for all 36 keys at a fixed
        address, so one debugger memory dump shows the whole sensor state. */
     .scan (NOLOAD) : {
@@ -195,6 +207,9 @@ SECTIONS
        "slow data overlaps the RGB code partition")
     ASSERT(SIZEOF(.ram_text) <= 1024, "SRAM flash writer exceeds first 1 KiB")
     ASSERT(_ebss <= __stack_floor, ".data/.bss overrun the stack floor")
+    ASSERT(ADDR(.adc_failure) >= __ram_origin &&
+       ADDR(.adc_failure) + SIZEOF(.adc_failure) <= __ram_origin + __image_ram_len,
+       "ADC failure record is outside the reserved image SRAM")
     ASSERT(ADDR(.scan) == __scan_start, "key scan block must be at 0x20007E00")
     ASSERT(SIZEOF(.scan) <= (__scan_end - __scan_start), "key scan block exceeds its window")
     ASSERT(ADDR(.noinit) == __mailbox_start, "debug mailbox must be at 0x20007F00")

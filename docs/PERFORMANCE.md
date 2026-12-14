@@ -135,3 +135,511 @@ Older indirect debugger observations were inconclusive and must not be used as
 startup timing or current hardware evidence. The former timing table is
 withdrawn. Static host/build budgets remain distinct from any future
 instrumented hardware acceptance.
+
+## 7. Experimental ADC diagnostics
+
+The opt-in `HE36_SENSOR_RAW_ONLY` path retains `g_he36_scan.raw[]` and the
+fixed 236-byte debugger block, but omits the BSP filter and baseline updates.
+The libhmk adapter consumes the raw array in this mode; it continues to perform
+its own key calibration and RGB profile/effect work. `HE36_ADC_INTERLEAVED_POLLING`
+adds scan service points around existing main-loop work without reordering those
+tasks. The full `he36_hmk` image keeps `HE36_RGB_EFFECTS` enabled.
+
+`HE36_DIAGNOSTIC_FIXED_ADC_TUNING` applies sample code 1 and a 12 µs settle
+window in the active image without writing over saved `0x9E` tuning. Foundation
+builds expose read-only raw-HID command `0x9F` for active code/window, ADC and
+tick rates, and scanner state, even when counter instrumentation is disabled.
+Response version 1 keeps the existing offsets: 0 command, 1 version, 2 sample
+code, 3–4 settling time in little-endian microseconds, 5–8 ADC Hz, 9–12 tick
+Hz, and 13–60 twelve little-endian `uint32_t` values. The counters are, in
+order: poll calls, DMA boundaries, observations with both DMA flags set,
+unsettled rejections, incoherent-snapshot rejections, accepted banks, accepted
+banks after 1, 2, 3, or 4+ passes, maximum poll gap in ticks, and maximum bank
+time in ticks. Byte 61 indicates raw-only processing, byte 62 indicates the
+compiled fast-scan path, and byte 63 indicates that scan counters are compiled
+in. Counter values are zero when byte 63 is clear. The separate read-only `0x9E`
+query returns saved tuning; it is not necessarily the active setting if a build
+uses the diagnostic override. `tools/hmk_analog.py config` reads both settings
+and active status, falling back to the existing `0x96` rate/error statistics
+when an older Foundation image does not implement `0x9F`.
+
+With `HE36_BUILD_SCAN_BENCHMARK`, `he36_scanbench` is a separate acquisition-only
+Foundation image: no USB, libhmk matrix/layout work, or LED renderer, while the
+fast settled scanner, raw-only mode, and RGB-effects clock branch remain
+compiled. It is intended to distinguish acquisition from application-loop
+costs after a separately reviewed and authorized hardware plan. Build and host
+tests prove compilation and static layout only. USB enumeration, scan rate,
+settling margin, data coherence, and sensor accuracy require independent
+hardware acceptance.
+
+`HE36_ADC_TIMER_TRIGGERED` is a separate, opt-in Foundation + fast-scan
+experiment (`tools/build.ps1 -AdcTimerTriggered`); it remains OFF by default and
+leaves continuous circular-DMA acquisition as the normal fallback. TIM4 CC4
+starts one 12-channel ADC sequence after a clock-derived delay. The scanner
+poll acknowledges DMA boundaries and re-arms the next sequence after bank
+switching or a rejected snapshot. The planner budgets twelve ADC conversions plus requested
+settling and a guard. Its 24 kHz sequence target is an upper planning input, not
+a measured event rate: software polling/re-arm adds latency, three banks are
+needed per full matrix, and neither coherent 8 kHz full-matrix throughput nor
+analog accuracy follows from the arithmetic. Host timing/scanner tests and
+cross-builds do not validate the target's TIM4-to-ADC route, trigger edge, DMA
+behavior, USB responsiveness, or sensor settling; hardware qualification is
+still required before this backend can be considered for use.
+
+## 8. One-shot DMA interrupt scan experiment
+
+The running keyboard answered two read-only 0x9F queries 1.252 seconds apart.
+It reported sample code 1, 5 us settling, a 12 MHz ADC clock and an 18 MHz
+SysTick clock. The counters advanced by 38,212 polls, 19,107 DMA boundaries and
+19,107 accepted banks, or approximately 30,528 polls and 15,265 valid banks
+per second. The separate 0x96 window reported 5,054 full scans/s and zero
+scanner errors. Maximum poll gap and bank time were 1,716 and 1,711 ticks
+(95.33 and 95.06 us). These are observations of the running keyboard before
+experimental installation. The older diagnostic protocol does not expose
+actual TIM4 registers.
+
+The no-delay build cache had interleaved polling disabled. The interleaved
+candidate enables the existing service points with the remaining no-delay
+options intact. The next candidates add diagnostics for the unchanged
+continuous and one-shot polled backends, plus a separate DMA IRQ backend.
+Both acquisition-only benchmarks use the measured sample code 1 and 5 us
+settling. The normal applications still read persisted tuning at startup.
+The bench has no USB or configurator. Its ELF exposes the
+g_he36_scanbench_window_* and g_he36_scanbench_tick_hz symbols; calculate
+full matrices/s as window_matrices times tick_hz divided by window_ticks.
+The bench is a stand-alone diagnostic image and is excluded from the
+normal Foundation manifest.
+
+Command 0x9F stays version 1. New read-only 0xA0 telemetry uses byte 1 of
+the request as a page selector. The response starts with command, version 1,
+page, status, then fifteen little-endian 32-bit words.
+
+- Page 0 provides backend ID (0 continuous, 1 timer-polled, 2 DMA IRQ), the
+  nominal rate and actual TIM4 input clock, PSC, ATRLR, CH4CVR, CTLR1,
+  CHCTLR2, CCER, ADC CTLR1/2, both error counters, SysTick Hz and target-period
+  overruns. CTLR1 is instantaneous and CEN can change during a DMA transaction.
+- Page 1 includes the device tick, valid/queued/processed bank counters,
+  complete acquired/processed matrix counters, faults, timeouts, IRQ entries,
+  queue depth high-water, overflows, dropped banks and restarts.
+- Pages 2 through 4 contain timing triples (observations, total ticks modulo
+  2^32 and lifetime maximum), plus settings-pause count and IRQ enable state.
+  Bank interval excludes deliberate settings pauses and synchronized restarts.
+  The ISR duration measures its C body. IRQ entry/prologue/return are excluded.
+  Arm-to-observation includes programmed settle, ADC conversion and the time
+  until software sees completion. Exact DMA-edge latency requires an
+  independent hardware timestamp. Settings pauses are recorded in ticks;
+  their timebase slows along with HCLK during flash operations.
+
+Use python tools/hmk_analog.py scan-telemetry --legacy for the baseline or
+python tools/hmk_analog.py scan-telemetry for a diagnostic candidate. The
+latter calculates valid sample and acquired/processed matrix rates from
+device-timed counter differences. The measured performance target is at
+least 24,000 valid banks and 8,000 acquired and processed matrices per second.
+Periodic TIM4 and smaller settle delays are outside this experiment.
+
+## 9. DMA IRQ regression evidence
+
+The installed build-experimental-bench-irq application enumerated as USB
+1209:0001 and answered the raw-HID configurator. Page 1 of command 0xA0 reported
+the following lifetime counts after key input stopped.
+
+| Counter | Observed |
+| --- | ---: |
+| Valid acquired banks | 15,459 |
+| Published queue records | 12,220 |
+| Processed banks | 9,065 |
+| Acquired / processed matrices | 5,153 / 1,935 |
+| DMA IRQ entries | 15,459 |
+| DMA / synchronization errors | 0 / 0 |
+| Timeouts / restarts | 4 / 3 |
+| Queue overflows / high-water | 3,239 / 8 |
+| Dropped banks, including resynchronization | 6,394 |
+
+Page 0 reported four scanner errors. Page 4 reported IRQ27 disabled after
+the terminal timeout and QingKe interrupt control 0x7888. Command 0x96
+reported zero current scans/s. Active tuning remained sample code 1, 5 us
+settling and 12 MHz ADC. TIM4 used a 144 MHz clock, PSC 0, ARR 1009 and CCR4
+1008 for a 7 us compare delay.
+
+The 120-byte first-failure record from SRAM address 0x20004810 identifies
+scanner-stall reason 22 after 15,459 completed banks. It captured bank 0
+armed and triggered, DMA1 CH1 CNTR=0, INTFR=0x07 (GIF, HT and TC),
+CFGR=0x258B (EN, TCIE and TEIE set, HTIE and CIRC clear), and TIM4
+INTFR=0x1F with OPM set and CEN clear. This proves a bank reached DMA
+completion without being collected. Earlier IRQ entries prove that initial
+DMA interrupt delivery worked. The first-failure path masks IRQ27 before
+capturing the record, which cannot tell whether the PFIC marked IRQ27
+pending before that mask. USB HID temporarily disappeared after the debugger
+read. When it returned, the same installed image had stopped after 15,457
+banks, again with four timeouts and three restarts. Over a one-second
+window it processed zero new banks while the main loop continued to poll.
+The accumulated accepted-bank intervals were 0.5032 s, close to the end of
+libhmk's 500 ms matrix calibration, after which the USB stack starts. This
+timing supports testing the isolated USB correction and does not establish
+that entry into IRQ85 caused the stall.
+
+The original app's USBHS vector tail-jumps through usbhs_service to
+dcd_int_handler, whose exit is RET. The isolated USB correction uses MRET.
+The corrected IRQ app also enables PFIC IRQ27 before the first intentional
+timer trigger, retains DMA pre-trigger validation, and retries unstable
+completion snapshots up to four times. An unverified IRQ completion faults
+the transaction. A timeout with a completed DMA bank is recorded explicitly
+as interrupt delivery failure. The queue capacity, ADC tuning and one-shot
+timer remain unchanged.
+
+For the corrected IRQ app, python tools/hmk_analog.py scan-telemetry
+--evidence includes new 0xA0 page 5. This reports the first failure reason
+and DMA/TIM4 evidence, current DMA flags/count/config, IRQ27 enable/pending/
+active state and the raw IRQ27 and IRQ85 priority bytes. It also reports IRQ85
+active state. The app keeps the existing pages and introduces no PFIC
+priority changes. The WCH SDK identifies IRQ27 and documents the PFIC layout.
+[WCH peripheral header](https://raw.githubusercontent.com/openwch/ch32v307/main/EVT/EXAM/SRC/Peripheral/inc/ch32v30x.h)
+[WCH PFIC header](https://raw.githubusercontent.com/openwch/ch32v307/main/EVT/EXAM/SRC/Core/core_riscv.h)
+
+## USB-PERF-01 measurement build
+
+### Baseline and source findings
+
+The reproducible baseline is `build-rgb-transport-recovery-60fps`
+(`35fac42`, application SHA-256
+`56af08acf87068f8cd40c3c1d3722591e36e52e1d01d8d36e00f478c3ffabc53`).
+It has the eight-entry completion-aware keyboard FIFO and press-time usage
+ownership. A separately identifiable INPUT-01 physical transition-preservation
+build was unavailable. The layout in this baseline reads the current matrix
+state and detects changes against its previous pass, so a press and release
+entirely between layout passes can be outside the USB FIFO's visibility.
+
+Two read-only idle trials of the connected HE36 ran for 2.015 and 2.016 s.
+The running application hash was unverified. Status version 1 reported
+mounted, requested/boot/config-descriptor interval 1/1/1, report protocol,
+28 bytes, idle 0. No new keyboard reports were needed during the second
+trial. Acquired matrices were about 10,447/s and processed matrices about
+9,239/s. The two trials saw 2,833 and 2,857 ADC queue overflows, 4,936 and
+4,981 dropped banks, high-water 8, and zero DMA/synchronization errors or
+acquisition restarts. Keyboard queue high-water was 2, with zero recorded
+overflows and zero transfer errors. Stable hardware acquisition with incomplete
+foreground publication is a separate observed issue. These trials did not
+measure controller-to-rearm latency or attribute the ADC drops to USB.
+
+The active generated WCH USBHS DCD reports High Speed unconditionally in its
+reset event. TinyUSB speed and the generated `bInterval=1` therefore describe
+the stack's configuration. Confirm actual speed with host-side enumeration
+and the booted diagnostic build's raw USBHS `SPEED_TYPE`. At High Speed,
+`bInterval=1` allows a 125 µs service interval. Successful completions depend
+on actual reports and cannot establish the host's IN-token cadence.
+
+With keyboard priority enabled, `main.c` services the USBHS controller before
+`tud_task()`. In `usbd.c` TinyUSB clears the endpoint busy/claimed state and
+dispatches the class callback during `tud_task()`. The keyboard callback checks
+the generation, length and bytes, then retires the transfer. The queue normally
+gets its next submission in `hid_send_reports()` from `layout_task()`, after
+interleaved acquisition, analog work and layout traversal. This establishes a
+possible software gap, whose duration and impact remain to be measured.
+
+The supplied `AE64-Pro-v0.12-complete-source.txt` binds scan, key processing,
+report scheduling and endpoint writes to the stock image. Its board code also
+documents the native ring's lack of full-queue rejection. The custom gamepad
+code separates physical evaluation from USB submission, uses an eight-record
+bounded digital queue and defaults to a 1 ms service gate. Those design
+choices do not establish the scheduling or speed of native keyboard reports.
+
+### Diagnostic image and protocol
+
+`build-usb-8k-deterministic` enables `-UsbPerfDiagnostics`
+(`HE36_USB_PERF_DIAGNOSTICS`, default OFF). The image keeps the baseline
+scheduler and USBHS dual service path. It adds no sample producer and changes
+no descriptors, endpoint setup, acquisition tuning or queue policy. The
+diagnostic consumes 272 bytes of static SRAM (24,532 bytes total, 44 bytes of
+conservative static headroom, with the existing 7,680-byte stack reservation).
+Application size increases from 95,204 to 96,924 bytes. Compare scan counters
+against the default build before interpreting heavily loaded timing captures.
+
+The host suite passed all 70 Python tests and the C suites, including new
+wraparound, timing-pairing and queue-barrier tests. ELF and Foundation
+package validation passed. Static USB descriptors and dereferenced USB
+strings matched the baseline. Recovery, reset stub and scanbench binaries
+matched byte for byte. With diagnostics OFF, the application, commit page
+and Foundation image also matched byte for byte.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `he36_hmk.bin` | `c355eed2b6482fee683afb5ef4a1771c8fac7d50c04f48b360ee9890f0cc50d0` |
+| `he36_hmk.elf` | `3e994cb3286ee2cbef2be7a60e65944b054a7c7851ac57cfcbd7eb5070d9592b` |
+| `he36_app_commit.bin` | `4aee5dff18965a7dfa19216ebc74ea4c474da8cd83c8878f70323141bedc4837` |
+| `he36_foundation.hex` | `3cfe604362a4f5be8c6238e3f4fd8d2dc8c35afed288ae80f4935e787d0277f7` |
+
+- `platform/ch32v305/usb_hs.c` and `include/he36_usb_perf.h` distinguish IRQ
+  handler entries, foreground calls and service passes with flags. The
+  controller observation is the transfer flag with the IN token for keyboard
+  endpoint 0x81. It is software observation of a latched indication for a
+  one-packet report. It cannot date when the flag was first raised or count
+  host IN tokens or NAKs. The IRQ-mask interval measures the local IRQ85
+  exclusion around foreground DCD service, including intervening interrupt
+  work. It does not measure all global interrupt masks.
+- `platform/ch32v305/usb_perf.c` records six phases. Report arming is timestamped
+  at entry to an accepted TinyUSB submit call. There is one extra queue-slot
+  timestamp per report. Valid callback pairing requires a single observed
+  keyboard IN, falling between submission and callback. An already queued
+  successor is sampled from both the callback and controller observation.
+  Session and queue barriers discard pending rearm samples. Counts, totals
+  and bins use unsigned wraparound. Maximums are since boot.
+- `external/libhmk.patch` reproduces the trace points in libhmk
+  `matrix.c`, `layout.c`, `hid.c` and `commands.c`. Physical
+  edge-to-commit is a sampled correlation of the latest calibrated transition
+  with the same key and direction in ordinary layout processing and the
+  resulting report batch. It cannot attribute individual keys in a batch or
+  see presses lost before layout. Raw physical edge counts include unmapped
+  keys and cannot be subtracted from report counts to infer key loss.
+- `0xA8` version 1 remains 3 pages. Version 2 accepts the same read operation,
+  returns 8 pages and retains the old contents for pages 0–2. Page 3 reports
+  controller evidence, SysTick frequency, IRQ/PFIC state, raw speed,
+  clock-control registers and frame number. Pages 4–6 each contain two
+  7-word timing records in the order decoded by `tools/hmk_analog.py`.
+  Each record is count, total, max and bins under 25, 25–<125, 125–<250,
+  and at least 250 µs at the 18 MHz tick rate. Page 7 reports press edges,
+  release edges and unpaired valid callbacks.
+
+### Hardware comparison procedure
+
+1. Keep the 60 FPS recovery baseline available. Capture baseline and diagnostic
+   runs on the same host and USB port using `python tools/hmk_analog.py usb-perf
+   --baseline --seconds 15` and `python tools/hmk_analog.py usb-perf --seconds 15`
+   respectively. Select 1, 2, 4 and 8 kHz and reboot as required for the boot
+   setting. Verify actual speed and endpoint 0x81's descriptor in a host USB
+   view or capture. Compare USBHS `SPEED_TYPE` (1 = High Speed), `bInterval`,
+   the HID protocol and report length in each run.
+2. At each rate capture idle, ordinary typing, Rapid Trigger, simultaneous and
+   advanced-key transitions, then repeat with both zones animated, XInput
+   enabled and configurator activity. Preserve the same input patterns and
+   Keyboard Inspector settings. Use a USB analyzer for actual bus timing if
+   available. Compare ADC throughput, both queue overflow counters, dropped
+   banks and reports delivered. Where the endpoint is idle, expect zero
+   completed reports with HID idle 0.
+3. A consistent callback-to-arm delay under queued load supports testing one
+   bounded keyboard-only service immediately after `tud_task()`.
+   A dominant controller-observation or dispatch delay instead calls for
+   examining the existing controller and event servicing. Verify ordinary
+   releases, modifiers, boot/report mode, wake and RGB recovery, then check
+   calibration and settings persistence. A hardware timing histogram and a
+   same-host Keyboard Inspector comparison are still required before choosing
+   any scheduling change.
+
+### First measured comparison and fast-rearm candidate
+
+The operator's 15.119 s diagnostic capture confirmed raw USBHS speed type 1,
+mounted report protocol, 28-byte NKRO and requested/boot/descriptor interval 1.
+It observed all 439 successful keyboard IN reports via IRQ service, with zero
+unpaired completions, failed reports or keyboard queue overflows. The
+foreground controller fallback saw no service flags during this window.
+The IRQ path remains paired with the existing independent polling fallback.
+
+| Measured interval | Samples | Mean | At least 125 µs |
+| --- | ---: | ---: | ---: |
+| Matched matrix edge to report commit | 111 | 118.1 µs | 56 |
+| Commit to arm | 439 | 6.8 µs | 7 |
+| Arm to controller observation | 439 | 69.7 µs | 27 |
+| Controller observation to callback | 439 | 91.4 µs | 127 |
+| Callback to next arm, queued successor | 7 | 137.5 µs | 7 |
+| Controller observation to next arm, queued successor | 7 | 310.0 µs | 7, of which 6 were at least 250 µs |
+
+The capture measured 10,454 acquired and 8,769 processed matrices/s, 26,874
+ADC queue overflows, and 53,582 dropped banks. The stock workload run
+measured 10,444 acquired and 9,015 processed matrices/s, with 362 successful
+reports and 23,378 ADC queue overflows. Different input volumes prevent an
+isolated overhead comparison. The paired timing bins identify a software
+rearm delay when the queue is waiting. They also identify an earlier
+dispatch delay that this first change leaves for a separate measurement.
+
+`build-usb-8k-fast-rearm` keeps `-UsbPerfDiagnostics` and adds the default-off
+`-KeyboardFastRearm`. A validated completion requests one early foreground
+service if the FIFO already has a successor. The main loop consumes that
+request immediately after `tud_task()` returns. The same keyboard sender
+checks session, ownership, queue age and endpoint readiness. A transport
+barrier invalidates the request. Pending USB events, input suppression and
+guided calibration defer to the normal path. The callback never submits
+reports. Shared HID, XInput and layout cadence retain the existing call
+order, with no changes to the USBHS or ADC interrupt paths.
+
+The candidate application is 97,100 bytes (+176 relative to the instrumented
+baseline), with identical static SRAM use. All 70 Python tests and the C
+suites passed, including early rearm, barriers and normal retry. The ELF
+checks and Foundation packaging passed. Static USB descriptors, recovery,
+reset stub and scanbench matched the instrumented baseline.
+With fast rearm disabled and build metadata pinned, the application, commit
+page and Foundation image matched the instrumented baseline byte for byte.
+
+| Candidate artifact | SHA-256 |
+| --- | --- |
+| `he36_hmk.bin` | `bb1918e14f5fe463e803523584eb00dcd188aa2330c4d61b70f8e3100850bc49` |
+| `he36_hmk.elf` | `2ccf2c7e1c1d33f46d756819ef7e832469b506a508cb6e6bc9492d9253393d72` |
+| `he36_app_commit.bin` | `998abbb10c9c2f9b0758a9df01237d1a389e6752b58cc9e97f34ccc69222a21c` |
+| `he36_foundation.hex` | `21e2bfbda5bf473dbada2dd57a1070135a056d9223cf6b6f491a4d9519920ea0` |
+
+After manually installing the candidate, run
+`python tools/hmk_analog.py usb-perf --seconds 15` under the same 8 kHz typing
+pattern and settings. Compare the two pending-successor histograms using
+their sample counts. A repeat with rapid alternating keys can yield more
+pending samples. Check processed scan rate, both overflow counters, and
+ordinary press/release and USB resume behavior. The candidate still needs
+that hardware capture.
+
+### Fast rearm result and early-dispatch candidate
+
+The operator's fast-rearm run completed 462 keyboard reports. Callback-to-arm
+averaged 9.4 µs for the two queued successors, and both were below 25 µs.
+The previous seven queued successors averaged 137.5 µs and all took at
+least 125 µs. Controller observation-to-arm for queued successors fell
+from 310.0 to 207.2 µs on average. The small samples establish that the
+shorter path runs. They do not estimate a reliable tail percentile.
+
+Controller observation-to-callback averaged 90.2 µs, compared with 91.4 µs
+before fast rearm. Of 462 callbacks, 124 took at least 125 µs and nine took
+at least 250 µs after controller observation. Scan throughput was 10,446
+acquired and 8,854 processed matrices/s (previously 10,454 and 8,769), with
+25,817 ADC queue overflows (previously 26,874). There were no failed or
+unpaired keyboard completions, keyboard queue overflows or ADC restarts.
+
+`build-usb-8k-early-dispatch` keeps the same diagnostics and rearm settings.
+It adds one foreground checkpoint after analog work and the existing scan
+service, immediately before layout. It runs only while a mounted, awake
+keyboard has a report in flight and the TinyUSB event queue is nonempty.
+The app-only `external/tinyusb-usbd-one-event.patch` caps this checkpoint
+at one event from the same FIFO with a zero timeout. It leaves the normal
+top-of-loop drain in place. The event at the head can belong to another
+USB interface, which preserves wire event order. No new dispatch runs from
+an ISR. The build keeps the USBHS polling fallback and ADC service points.
+The default-off build option is `-KeyboardEarlyDispatch`.
+
+The application is 97,564 bytes (+464 bytes compared with fast rearm), with
+the same 24,532 bytes of static SRAM use. The host suite, ELF checks and
+Foundation packaging passed. Static descriptor payloads, recovery, reset
+stub and scanbench match the fast-rearm image.
+
+| Candidate artifact | SHA-256 |
+| --- | --- |
+| `he36_hmk.bin` | `d3bef337f6452697b10b41b10421a55dcfef39903af2c0d5bb8ff0e220918cd1` |
+| `he36_hmk.elf` | `539290c9c39007da6448ab6b41d2bde2325df279fb06abca8431ed9e08cd1f50` |
+| `he36_app_commit.bin` | `1775408811b2b9028978537bb149d2d8d2ad00e292a229090e46234e5fac7d40` |
+| `he36_foundation.hex` | `2b702ee7576257746f9721cb78ae5cba884227f98f721c235a24912149f67d6f` |
+
+In the operator's 15.117 s early-dispatch capture, controller
+observation-to-callback averaged 58.5 µs (previously 90.2 µs).
+Two of 379 callbacks took at least 125 µs (0.5%, previously 124 of 462,
+26.8%). None took at least 250 µs (previously nine). All 379 successful
+reports paired with a controller observation. There were zero keyboard
+report failures or queue overflows. No report was waiting when a callback
+completed, so the queued-successor rearm histograms have no samples.
+
+Acquisition was 10,459 matrices/s and processing was 8,812 matrices/s
+(previously 10,446 and 8,854). ADC queue overflows increased from 25,817
+to 27,724 and dropped banks from 51,394 to 53,331. The input volumes
+differ between runs, so this capture does not establish that the change
+caused the ADC counts to rise. A matched workload with simultaneous keys
+and Rapid Trigger is needed to compare queue headroom and queued rearm.
+Host event timing and physical transition preservation remain unverified.
+
+A second early-dispatch capture ran for 15.116 s and completed 960 reports
+without a failed or unpaired completion or keyboard queue overflow.
+Controller observation-to-callback averaged 59.9 µs. Eleven callbacks
+(1.15%) took at least 125 µs and none took at least 250 µs. All 960 reports
+armed within 25 µs of commit. The keyboard queue high-water remained one,
+so this run also yielded no queued-successor rearm samples.
+
+Acquisition held at 10,463 matrices/s, while processing fell to 8,717
+matrices/s. There were 28,805 ADC queue overflows and 56,050 dropped banks,
+with zero DMA errors or scanner restarts. These counts concern sensor
+snapshots. The 1,027 detected physical edges and 960 completed reports
+cannot be compared one for one because a report can carry multiple
+changes and physical edges can leave logical keyboard state unchanged.
+
+The paired UCX and Keyboard Inspector captures confirm that the Inspector
+goal remains open on early dispatch. UCX endpoint rundown identified the
+High Speed interrupt IN endpoint 0x81 with `bInterval=1`. Of 587 interrupt
+completions, 547 were successful 28-byte keyboard transfers. The other 40
+were 64-byte configurator transfers on 0x01 and 0x83.
+
+The 18.31 s keyboard completion window contained 580 HE36 Inspector events.
+Folding timestamps onto a 125 µs period gave a normalized 8 kHz phase
+concentration of 0.154 at UCX completion and 0.061 at Inspector input.
+Zero denotes uniform phase and one denotes identical phase. Exactly
+8,000 Hz was the strongest phase component tested across 7,900–8,100 Hz
+at UCX, where phases still occupied the full period. Inspector had no
+distinct 8 kHz peak. These measurements show a weak 8 kHz component
+in the Windows USB transfer completion timestamps that is weaker by
+Inspector. They do not locate the first loss of timing coherence: UCX
+timestamps are taken in software after the electrical transaction.
+The next discriminating measurement is a physical High Speed USB capture
+of endpoint 0x81 against SOF, or a same-host AE64 control at the UCX and
+Inspector points if physical capture is unavailable. No firmware change
+is justified by the two timestamp streams alone.
+
+## XInput performance on the early-dispatch baseline
+
+The candidate starts from `build-usb-8k-early-dispatch` and retains the
+same build options, including USB timing diagnostics, early dispatch and
+fast rearm. It brings forward only the XInput work and targeted host
+checks from the earlier GP-01 experiment.
+
+The earlier idle hardware comparison measured about 10,453 acquired and
+8,809 processed matrices/s with XInput off. With XInput on, three windows
+measured 10,449–10,452 acquired and 7,233–7,254 processed matrices/s.
+ADC queue overflows rose from 1,894/s to 3,662–3,682/s and dropped or
+resynchronized banks from 3,558/s to 6,724–6,732/s. XInput-on timing was
+31.89 µs mean bank interval, 36.11–36.13 µs mean foreground service
+interval, 26.36–26.40 µs mean foreground publication time and 5.69 µs
+mean DMA ISR body. The acquisition counters held steady. The measured
+slowdown in that comparison was in foreground processing. These are
+historical observations on the installed comparison image. They are
+not a benchmark of the new candidate.
+
+- `xinput_task()` checks the endpoint and TinyUSB readiness and busy
+  state ahead of analog preparation. The existing claim and immutable
+  transfer-buffer rules still apply. Rejected and failed submissions
+  leave the latest report eligible for retry.
+- Each stick caches its four direction aggregates and each trigger caches
+  its aggregate independently. The curve, profile and stick settings
+  participate in cache invalidation. Clear, suppression and USB session
+  boundaries invalidate results explicitly. Digital button collection
+  and transport retry remain independent of analog cache hits.
+- A zero vector bypasses all square roots. For a single nonzero axis,
+  the maximum vector magnitude is 255 and the circular correction
+  multiplies that axis by one. The same analog curve can be applied
+  directly. Diagonals keep the existing math and integer rounding.
+- The aggregation pass resolves the mapping once and avoids redundant
+  press-state writes. Layout uses one profile for gamepad lookups during
+  the pass. Its pending profile switch still applies after the pass.
+
+Use `build-xinput-performance` for the hardware A/B. For each firmware,
+keep USB interval, ADC tuning, profiles and RGB settings fixed and run
+`python tools/hmk_analog.py scan-telemetry --seconds 30`. Compare XInput
+off, enabled with no mappings, mapped idle, cardinal and diagonal
+movement, changing distances, multiple axes and triggers, and keyboard
+activity with RGB enabled. Compare hardware-acquired and processed rates,
+foreground and ISR timing, queue overflow and drop rates. The candidate
+needs to sustain at least 8,000 **processed** matrices/s with XInput on,
+with no new input or USB failures or increased queue pressure under
+matched workloads. Existing scan telemetry suffices for that gate.
+
+The build passed all 70 Python tests, the C suites, ELF validation and
+Foundation validation. The XInput host test compared 262,144 stick
+vectors against the original arithmetic across square/circular and
+snappy/non-snappy modes. It also exercised opposite directions, curve
+edits, independent triggers and digital buttons, duplicate owners,
+layer/profile changes, busy-endpoint coalescing, failure retry,
+suppression and reconnect. Static descriptors, recovery, reset stub
+and scanbench matched the early-dispatch baseline. The keyboard and
+XInput still share the same polling-interval selection path.
+
+The application is 98,064 bytes (+500). Fast-flash code and constants
+occupy 98,020 bytes. Static SRAM is 24,552 bytes (+20), leaving 24 bytes
+below the stack floor in the memory report and retaining the 7,680-byte
+stack reservation. Additional profiling and lookup tables were deferred.
+Windows found no connected HE36 application interface during this turn.
+Candidate hardware throughput, latency and queue pressure remain untested.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `he36_hmk.bin` | `f8ead6f2e0b04cd9ef1932f0e937cd8bf044b171f40c4693703cb50360a8c085` |
+| `he36_hmk.elf` | `c57c744d34b5640491921031ac02d6781609a0f8edb487e442d7f298a70b6a35` |
+| `he36_app_commit.bin` | `6c13da0a79664ab3a52b28714b030dacd19e72fb2ca0163404f94130d4205c8c` |
+| `he36_foundation.hex` | `cdd6693499b53a7682309d1637d3c1bfa3e9405440552761097309200ec73fbd` |

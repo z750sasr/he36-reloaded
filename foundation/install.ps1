@@ -7,12 +7,15 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^wchlink://[0-9a-fA-F]+$')]
     [string]$Probe,
+    [string]$BuildDir = "build-foundation",
     [switch]$Program
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$artifacts = Join-Path $root "build-foundation/artifacts"
+$artifacts = Join-Path (Join-Path $root $BuildDir) "artifacts"
+# The reviewed extended-range LinkE tool stays in the commissioned location;
+# BuildDir selects only a package and never a different programmer binary.
 $tool = Join-Path $root "build-foundation/linke/target/release/ch32rv.exe"
 $manifest = ConvertFrom-Json -InputObject (Get-Content -Raw -LiteralPath (Join-Path $artifacts "he36_foundation.json"))
 

@@ -40,6 +40,12 @@ connected through its WCH-LinkE in RISC-V mode. Identify the physical PCB and
 trace the probe cable before selecting the probe. The VID/PID alone is shared
 by project images.
 
+### ADC timing test candidate (offline only)
+
+`build-adc-testing/artifacts/he36_hmk.bin` is an experimental Foundation/RGB-effects image with the configurator-gated ADC sample-time and bank-settle controls. It is 54,320 bytes; SHA-256 `b69f44910e7032385ecac3fe5e285b8d9d64846a854a9f1ccf84626ea9923067`. The image is structurally validated, fits below the reserved `0x0801E000` configuration window, and has not been installed or measured on hardware. Its ADC test bounds (sample code 0–7, settle 1–500 µs) are experimental, not qualified calibration values. Do not flash or save settings without separate authorization under this document's device-operation rules.
+
+Updated configurator source is in `C:\GitHub\hmkconf`; its `npm run check`, `npm run build`, and changed-file Prettier check passed. Changes add the ADC timing controls and a configurator-only pause for live ADC snapshots. The UI requires an explicit Save and manual restart; it does not reboot the keyboard.
+
 ### Images and erase bounds
 
 All end addresses below are exclusive. This procedure erases only the
@@ -47,7 +53,7 @@ All end addresses below are exclusive. This procedure erases only the
 
 | Purpose | File | Bytes | SHA-256 | Image end | Erase end |
 | --- | --- | ---: | --- | --- | --- |
-| Compare keyboard-priority USB service | `build-keyboard-priority/artifacts/he36_hmk.bin` | 44,140 | `bfb47496a8b2d3d7bb314c914cd2926076759594e287035740829206e907056b` | `0x0800AC6C` | `0x0800AD00` |
+| Profile switcher and keyboard-priority settings candidate | `build-keyboard-priority/artifacts/he36_hmk.bin` | 44,448 | `5d7a46fccdca24d7452b464379d5b88b74179821a06fa2479c068ced47874aa8` | `0x0800ADA0` | `0x0800AE00` |
 | Commission fast scan and adjustable USB polling | `build-fast-polling/artifacts/he36_hmk.bin` | 44,136 | `15a5e24162e219994eb04929f690b2abf14c7f0e9f11e3d50fd5b14dafd3ae8f` | `0x0800AC68` | `0x0800AD00` |
 | Commission layer RGB and mouse movement | `build-layer-rgb/artifacts/he36_hmk.bin` | 43,480 | `fe46ba7dc3f76bbb4b76e6f8e52e02829c8bb25338d49a5e0a546b21d069fb3d` | `0x0800A9D8` | `0x0800AA00` |
 | Earlier settings candidate | `build-persistent/artifacts/he36_hmk.bin` | 42,140 | `dcf2f66f41e71246d73c9b05cc7044dba0d06fb474dfcc34b745edf7b0dd9062` | `0x0800A49C` | `0x0800A500` |

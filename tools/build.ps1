@@ -15,10 +15,35 @@
     instead of the internal RC oscillator. Falls back to HSI at runtime when the
     crystal does not start.
 
+.PARAMETER OptimizeForSpeed
+    Compile firmware and USB objects with -O2 instead of the default -Os.
+
+.PARAMETER RawOnlyScan
+    Skip BSP filtering and baseline maintenance while retaining raw samples.
+
+.PARAMETER AdcDmaIrqScan
+    Advance one-shot TIM4 ADC transactions from the DMA1 channel 1 interrupt.
+
+.PARAMETER InterleavedAdcPolling
+    Add bounded scan service points between existing libhmk main-loop tasks.
+
+.PARAMETER ScanDiagnostics
+    Expose active tuning and scan counters through raw-HID command 0x9F.
+
+.PARAMETER FixedAdcTuning
+    Apply sample code 1 / 12 us without changing saved tuning.
+
+.PARAMETER SkipRgbRenderDiagnostic
+    Opt-in diagnostic bypass of the LED configuration/render task.
+
+.PARAMETER BuildScanBenchmark
+    Build an additional isolated acquisition-only Foundation image.
+
 .EXAMPLE
     ./tools/build.ps1 -Clean
     ./tools/build.ps1 -DiagUart -BuildDir build-uart
     ./tools/build.ps1 -Hse -BuildDir build-hse
+    ./tools/build.ps1 -OptimizeForSpeed -Foundation -RgbEffects -BuildDir build-fast
 #>
 [CmdletBinding()]
 param(
@@ -27,11 +52,37 @@ param(
     [switch]$SkipTests,
     [switch]$Hse,
     [switch]$RgbDiagnostic,
+    [switch]$OptimizeForSpeed,
     [switch]$PersistentSettings,
     [switch]$FastScan,
+    [switch]$AdcTimerTriggered,
+    [switch]$AdcDmaIrqScan,
+    [switch]$PerKeyCalibration,
+    [switch]$CalibrationFlashWrites,
     [switch]$KeyboardPriority,
+    [switch]$KeyboardFastRearm,
+    [switch]$KeyboardEarlyDispatch,
+    [switch]$ReliableKeyboard,
+    [switch]$KeyboardTransitionQueue,
     [switch]$Foundation,
     [switch]$RgbEffects,
+    [switch]$RgbSmooth30Fps,
+    [switch]$RgbLightbar60Fps,
+    [switch]$RgbTransportRecovery,
+    [switch]$UsbRemoteWakeup,
+    [switch]$RgbBrightnessExperiment,
+    [switch]$TransportDiagnostics,
+    [switch]$UsbStatusPages,
+    [switch]$UsbPerfDiagnostics,
+    [ValidateRange(0, 5)][int]$CompatibilityStage = 0,
+    [switch]$RawOnlyScan,
+    [switch]$InterleavedAdcPolling,
+    [switch]$ScanDiagnostics,
+    [switch]$FixedAdcTuning,
+    [switch]$SkipRgbRenderDiagnostic,
+    [switch]$BuildScanBenchmark,
+    [ValidateRange(0, 7)][int]$ScanBenchSampleCode = 1,
+    [ValidateRange(1, 500)][int]$ScanBenchSettleUs = 12,
     [ValidateRange(0, 1)][int]$KeyOrder = 1,
     [ValidateRange(0, 1)][int]$BarOrder = 1,
     # Strip brightness in percent (0..100). The strips are the board's largest
@@ -82,6 +133,8 @@ try {
     # Not $hse: PowerShell variable names are case-insensitive, so $hse would
     # collide with the [switch]$Hse parameter above.
     $hseArg = if ($Hse) { "ON" } else { "OFF" }
+    $optimizationArg = if ($OptimizeForSpeed) { "ON" } else { "OFF" }
+    $persistentArg = if ($Foundation -or $PersistentSettings) { "ON" } else { "OFF" }
     Invoke-Native -Exe $Python -What "cmake configure" -Arguments @(
         "-m", "cmake", "-S", ".", "-B", $BuildDir, "-G", "Ninja",
         "--toolchain=cmake/riscv-none-elf.cmake",
@@ -90,12 +143,38 @@ try {
         "-DHE36_DIAG_UART=$diag",
         "-DHE36_CLOCK_USE_HSE=$hseArg",
         "-DHE36_LED_LEVEL=$LedLevel",
-        "-DHE36_PERSISTENT_SETTINGS=$(if ($PersistentSettings) { 'ON' } else { 'OFF' })",
+        "-DHE36_PERSISTENT_SETTINGS=$persistentArg",
         "-DHE36_FAST_SCAN=$(if ($FastScan) { 'ON' } else { 'OFF' })",
+        "-DHE36_ADC_TIMER_TRIGGERED=$(if ($AdcTimerTriggered) { 'ON' } else { 'OFF' })",
+        "-DHE36_ADC_DMA_IRQ_SCAN=$(if ($AdcDmaIrqScan) { 'ON' } else { 'OFF' })",
+        "-DHE36_PER_KEY_CALIBRATION=$(if ($PerKeyCalibration) { 'ON' } else { 'OFF' })",
+        "-DHE36_CALIBRATION_FLASH_WRITES=$(if ($CalibrationFlashWrites) { 'ON' } else { 'OFF' })",
         "-DHE36_FOUNDATION=$(if ($Foundation) { 'ON' } else { 'OFF' })",
+        "-DHE36_USB_STATUS_PAGES=$(if ($UsbStatusPages) { 'ON' } else { 'OFF' })",
+        "-DHE36_USB_PERF_DIAGNOSTICS=$(if ($UsbPerfDiagnostics) { 'ON' } else { 'OFF' })",
+        "-DHE36_COMPAT_STAGE=$CompatibilityStage",
+        "-DHE36_TRANSPORT_DIAGNOSTICS=$(if ($TransportDiagnostics) { 'ON' } else { 'OFF' })",
+        "-DHE36_RGB_BRIGHTNESS_EXPERIMENT=$(if ($RgbBrightnessExperiment) { 'ON' } else { 'OFF' })",
+        "-DHE36_RGB_SMOOTH_30FPS=$(if ($RgbSmooth30Fps) { 'ON' } else { 'OFF' })",
+        "-DHE36_RGB_LIGHTBAR_60FPS=$(if ($RgbLightbar60Fps) { 'ON' } else { 'OFF' })",
+        "-DHE36_RGB_TRANSPORT_RECOVERY=$(if ($RgbTransportRecovery) { 'ON' } else { 'OFF' })",
+        "-DHE36_USB_REMOTE_WAKEUP=$(if ($UsbRemoteWakeup) { 'ON' } else { 'OFF' })",
         "-DHE36_RGB_EFFECTS=$(if ($RgbEffects) { 'ON' } else { 'OFF' })",
+        "-DHE36_USB_KEYBOARD_TRANSITION_QUEUE=$(if ($KeyboardTransitionQueue) { 'ON' } else { 'OFF' })",
+        "-DHE36_USB_RELIABLE_KEYBOARD=$(if ($ReliableKeyboard) { 'ON' } else { 'OFF' })",
         "-DHE36_USB_KEYBOARD_PRIORITY=$(if ($KeyboardPriority) { 'ON' } else { 'OFF' })",
+        "-DHE36_USB_KEYBOARD_FAST_REARM=$(if ($KeyboardFastRearm) { 'ON' } else { 'OFF' })",
+        "-DHE36_USB_KEYBOARD_EARLY_DISPATCH=$(if ($KeyboardEarlyDispatch) { 'ON' } else { 'OFF' })",
+        "-DHE36_SENSOR_RAW_ONLY=$(if ($RawOnlyScan) { 'ON' } else { 'OFF' })",
+        "-DHE36_ADC_INTERLEAVED_POLLING=$(if ($InterleavedAdcPolling) { 'ON' } else { 'OFF' })",
+        "-DHE36_SCAN_DIAGNOSTICS=$(if ($ScanDiagnostics) { 'ON' } else { 'OFF' })",
+        "-DHE36_DIAGNOSTIC_FIXED_ADC_TUNING=$(if ($FixedAdcTuning) { 'ON' } else { 'OFF' })",
+        "-DHE36_DIAGNOSTIC_SKIP_RGB_RENDER=$(if ($SkipRgbRenderDiagnostic) { 'ON' } else { 'OFF' })",
+        "-DHE36_BUILD_SCAN_BENCHMARK=$(if ($BuildScanBenchmark) { 'ON' } else { 'OFF' })",
+        "-DHE36_SCANBENCH_SAMPLE_CODE=$ScanBenchSampleCode",
+        "-DHE36_SCANBENCH_SETTLE_US=$ScanBenchSettleUs",
         "-DHE36_RGB_DIAGNOSTIC=$(if ($RgbDiagnostic) { 'ON' } else { 'OFF' })",
+        "-DHE36_OPTIMIZE_FOR_SPEED=$optimizationArg",
         "-DHE36_LED_KEY_ORDER=$KeyOrder",
         "-DHE36_LED_BAR_ORDER=$BarOrder"
     )

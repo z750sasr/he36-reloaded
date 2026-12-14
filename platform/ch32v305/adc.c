@@ -2,8 +2,23 @@
  * HE36 Reloaded - ADC1 + DMA1 scan driver (CH32V305).
  */
 #include "he36_adc.h"
+#include "he36_adc_sequence.h"
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+#include "he36_sensor.h"
+#endif
+#include "he36_adc_failure.h"
+#ifdef HE36_SCAN_DIAGNOSTICS
+#include "he36_scan_telemetry.h"
+#endif
+#ifdef HE36_ADC_TIMER_TRIGGERED
+#include "he36_adc_transaction.h"
+#endif
 #include "he36_platform.h"
+#include <string.h>
 #include "he36_regs.h"
+#ifdef HE36_ADC_TIMER_TRIGGERED
+#include "he36_adc_timing.h"
+#endif
 
 /*
  * ADC1 channel to GPIO mapping (CH32V30x pin definition table). Only the
@@ -22,12 +37,182 @@ static const adc_pin_t s_adc_pins[] = {
     { 12u, 'C', 2u }, { 13u, 'C', 3u }, { 14u, 'C', 4u }, { 15u, 'C', 5u },
 };
 
+#if defined(HE36_FAST_SCAN) && \
+    (defined(HE36_ADC_SETTLED_SCAN) || defined(HE36_RGB_EFFECTS))
+static uint32_t s_rank_ticks;
+
+/* ADC sampling time + 12.5 conversion cycles, by sample-time code. */
+static const uint16_t k_adc_rank_cycles[8] = {
+    14u, 20u, 26u, 41u, 54u, 68u, 84u, 252u
+};
+#endif
+
 static volatile uint16_t *s_buffer;
 static unsigned s_count;
 static uint32_t s_errors;
 static uint16_t s_calibration;
 static uint32_t s_passes;
+#ifdef HE36_SCAN_DIAGNOSTICS
+static uint32_t s_last_boundary_flags;
+#endif
 static int s_running;
+static uint32_t s_failure_current_bank;
+static uint32_t s_failure_completed_banks;
+#ifdef HE36_TARGET
+__attribute__((section(".noinit.he36_adc_failure"), used, aligned(4)))
+#endif
+he36_adc_failure_record_t g_he36_adc_failure_record;
+#ifdef HE36_ADC_TIMER_TRIGGERED
+#define ADC_TIMER_CC4IF (1u << 4)
+#define ADC_TIMER_DMA_FLAGS (HE36_DMA_INTFR_GIF1 | HE36_DMA_INTFR_HT1 | \
+                             HE36_DMA_INTFR_TC1 | HE36_DMA_INTFR_TE1)
+static uint32_t s_timer_trigger_hz;
+#ifdef HE36_SCAN_DIAGNOSTICS
+static uint32_t s_timer_armed_at;
+static uint32_t s_timer_hz;
+#endif
+static he36_adc_tx_state_t s_timer_state;
+static int s_timer_started;
+static uint8_t s_channels[HE36_ADC_MAX_SEQUENCE];
+static uint8_t s_sample_code;
+static uint16_t s_settle_us;
+static he36_adc_sequence_regs_t s_timer_sequence;
+#endif
+
+static void adc_failure_snapshot(he36_adc_failure_record_t *snapshot)
+{
+    memset(snapshot, 0, sizeof(*snapshot));
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    snapshot->transaction_state = (uint32_t)s_timer_state;
+    snapshot->timer_started = (uint32_t)s_timer_started;
+#else
+    snapshot->transaction_state = 0u;
+    snapshot->timer_started = 0u;
+#endif
+    snapshot->dma_intfr = HE36_DMA1->INTFR;
+    snapshot->dma_cfgr = HE36_DMA1_CH1->CFGR;
+    snapshot->dma_cntr = HE36_DMA1_CH1->CNTR;
+    snapshot->dma_maddr = HE36_DMA1_CH1->MADDR;
+    snapshot->dma_paddr = HE36_DMA1_CH1->PADDR;
+    snapshot->adc_statr = HE36_ADC1->STATR;
+    snapshot->adc_ctlr1 = HE36_ADC1->CTLR1;
+    snapshot->adc_ctlr2 = HE36_ADC1->CTLR2;
+    snapshot->adc_samptr1 = HE36_ADC1->SAMPTR1;
+    snapshot->adc_samptr2 = HE36_ADC1->SAMPTR2;
+    snapshot->adc_rsqr1 = HE36_ADC1->RSQR1;
+    snapshot->adc_rsqr2 = HE36_ADC1->RSQR2;
+    snapshot->adc_rsqr3 = HE36_ADC1->RSQR3;
+    snapshot->tim4_ctlr1 = HE36_TIM4->CTLR1;
+    snapshot->tim4_intfr = HE36_TIM4->INTFR;
+    snapshot->tim4_cnt = HE36_TIM4->CNT;
+    snapshot->tim4_psc = HE36_TIM4->PSC;
+    snapshot->tim4_arr = HE36_TIM4->ATRLR;
+    snapshot->tim4_ccr4 = HE36_TIM4->CH4CVR;
+    snapshot->rcc_cfgr0 = HE36_RCC->CFGR0;
+    snapshot->requested_count = (uint32_t)s_count;
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    snapshot->sample_code = (uint32_t)s_sample_code;
+    snapshot->settle_us = (uint32_t)s_settle_us;
+    snapshot->trigger_hz = s_timer_trigger_hz;
+#else
+    snapshot->sample_code = 0u;
+    snapshot->settle_us = 0u;
+    snapshot->trigger_hz = 0u;
+#endif
+    snapshot->current_bank = s_failure_current_bank;
+    snapshot->completed_banks = s_failure_completed_banks;
+}
+
+void he36_adc_failure_clear(void)
+{
+    memset(&g_he36_adc_failure_record, 0, sizeof(g_he36_adc_failure_record));
+    s_failure_current_bank = 0u;
+    s_failure_completed_banks = 0u;
+}
+
+const he36_adc_failure_record_t *he36_adc_failure_get(void)
+{
+    return g_he36_adc_failure_record.magic == HE36_ADC_FAILURE_MAGIC
+        ? &g_he36_adc_failure_record : 0;
+}
+
+void he36_adc_failure_set_context(uint32_t current_bank, uint32_t completed_banks)
+{
+    s_failure_current_bank = current_bank;
+    s_failure_completed_banks = completed_banks;
+}
+
+void he36_adc_failure_report(he36_adc_failure_reason_t reason)
+{
+    he36_adc_failure_record_t snapshot;
+    adc_failure_snapshot(&snapshot);
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    if (reason == HE36_ADC_FAIL_SCANNER_STALL && snapshot.dma_cntr == 0u &&
+        (snapshot.dma_intfr & (HE36_DMA_INTFR_GIF1 | HE36_DMA_INTFR_TC1 | HE36_DMA_INTFR_TE1)) ==
+            (HE36_DMA_INTFR_GIF1 | HE36_DMA_INTFR_TC1) &&
+        (snapshot.tim4_intfr & ADC_TIMER_CC4IF) != 0u) {
+        reason = HE36_ADC_FAIL_IRQ_DELIVERY;
+    }
+#endif
+    (void)he36_adc_failure_capture(&g_he36_adc_failure_record, &snapshot, reason);
+}
+
+#ifdef HE36_ADC_TIMER_TRIGGERED
+static int adc_timer_arm(void)
+{
+    HE36_TIM4->CTLR1 &= (uint16_t)~HE36_TIM_CEN;
+    /* Status clear is write-zero-to-clear on TIM4. */
+    HE36_TIM4->INTFR = 0u;
+    HE36_TIM4->CNT = 0u;
+    if ((HE36_TIM4->INTFR & ADC_TIMER_CC4IF) != 0u ||
+        HE36_TIM4->CNT != 0u) {
+        he36_adc_failure_report(HE36_ADC_FAIL_TIMER_CONFIGURATION);
+        return -1;
+    }
+    s_timer_state = HE36_ADC_TX_ARMED;
+#ifdef HE36_SCAN_DIAGNOSTICS
+    s_timer_armed_at = HE36_SYSTICK->CNT_L;
+#endif
+    HE36_TIM4->CTLR1 |= HE36_TIM_CEN;
+    if ((HE36_TIM4->CTLR1 & HE36_TIM_CEN) == 0u) {
+        he36_adc_failure_report(HE36_ADC_FAIL_TIMER_CONFIGURATION);
+        return -1;
+    }
+    s_timer_started = 1;
+    return 0;
+}
+
+static int adc_dma_arm_finite(void)
+{
+    he36_dma_channel_regs_t *ch = HE36_DMA1_CH1;
+
+    ch->CFGR &= ~HE36_DMA_CFGR_EN;
+    HE36_DMA1->INTFCR = 0x0Fu; /* DMA1 channel 1 flags only. */
+    ch->MADDR = (uint32_t)s_buffer;
+    ch->CNTR = s_count;
+    ch->CFGR = (ch->CFGR & ~(HE36_DMA_CFGR_CIRC | HE36_DMA_CFGR_DIR)) |
+        HE36_DMA_CFGR_MINC | HE36_DMA_CFGR_PSIZE_HW |
+        HE36_DMA_CFGR_MSIZE_HW | HE36_DMA_CFGR_PL_HIGH;
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    const uint32_t irq_mask = HE36_DMA_CFGR_TCIE | HE36_DMA_CFGR_HTIE | HE36_DMA_CFGR_TEIE;
+    const uint32_t irq_config = HE36_DMA_CFGR_TCIE | HE36_DMA_CFGR_TEIE;
+    ch->CFGR = (ch->CFGR & ~irq_mask) | irq_config;
+    if ((ch->CFGR & irq_mask) != irq_config) {
+        he36_adc_failure_report(HE36_ADC_FAIL_DMA_CONFIGURATION);
+        return -1;
+    }
+#endif
+    ch->CFGR |= HE36_DMA_CFGR_EN;
+    if ((ch->CFGR & HE36_DMA_CFGR_EN) == 0u || ch->CNTR != s_count ||
+        (ch->CFGR & HE36_DMA_CFGR_CIRC) != 0u ||
+        ch->PADDR != (uint32_t)&HE36_ADC1->RDATAR ||
+        ch->MADDR != (uint32_t)s_buffer) {
+        he36_adc_failure_report(HE36_ADC_FAIL_DMA_ARM);
+        return -1;
+    }
+    return 0;
+}
+#endif
 
 int he36_adc_channel_pin(uint8_t channel, char *port, uint8_t *pin)
 {
@@ -51,22 +236,19 @@ static he36_gpio_regs_t *port_regs(char port)
     }
 }
 
-static void adc_set_rank(unsigned rank, uint8_t channel)
+static void adc_set_sample_time(uint8_t channel, uint8_t sample_code)
 {
     volatile uint32_t *reg;
     unsigned shift;
 
-    if (rank <= 6u) {
-        reg = &HE36_ADC1->RSQR3;
-        shift = 5u * (rank - 1u);
-    } else if (rank <= 12u) {
-        reg = &HE36_ADC1->RSQR2;
-        shift = 5u * (rank - 7u);
+    if (channel >= 10u) {
+        reg = &HE36_ADC1->SAMPTR1;
+        shift = 3u * (channel - 10u);
     } else {
-        reg = &HE36_ADC1->RSQR1;
-        shift = 5u * (rank - 13u);
+        reg = &HE36_ADC1->SAMPTR2;
+        shift = 3u * channel;
     }
-    *reg = (*reg & ~(0x1Fu << shift)) | ((uint32_t)(channel & 0x1Fu) << shift);
+    *reg = (*reg & ~(7u << shift)) | ((uint32_t)(sample_code & 7u) << shift);
 }
 
 /*
@@ -75,13 +257,14 @@ static void adc_set_rank(unsigned rank, uint8_t channel)
  * running would never clear them, so the wait is capped and counted instead of
  * spinning forever. 400000 iterations is roughly 14 ms at 144 MHz.
  */
-static int adc_wait_clear(uint32_t bit)
+static int adc_wait_clear(uint32_t bit, he36_adc_failure_reason_t reason)
 {
     uint32_t spins = 400000u;
 
     while ((HE36_ADC1->CTLR2 & bit) != 0u) {
         if (spins-- == 0u) {
             s_errors++;
+            he36_adc_failure_report(reason);
             return -1;
         }
     }
@@ -96,25 +279,136 @@ static void adc_busy_wait_short(void)
     }
 }
 
-int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *buffer)
+#ifdef HE36_ADC_TIMER_TRIGGERED
+
+static void adc_timer_update_ctlr2(
+    uint32_t clear_mask,
+    uint32_t set_mask)
 {
-    if (channels == 0 || buffer == 0 || count == 0u || count > HE36_ADC_MAX_SEQUENCE) {
+    const uint32_t old_value = HE36_ADC1->CTLR2;
+
+    const uint32_t new_value =
+        (old_value & ~clear_mask) | set_mask;
+
+    if (new_value != old_value) {
+        HE36_ADC1->CTLR2 = new_value;
+    }
+}
+
+static int adc_timer_reinitialize(void)
+{
+    /* Reset ADC1 itself to terminate uncertain activity and reset its rank phase. */
+    const uint32_t before_reset = HE36_RCC->APB2PRSTR;
+    HE36_RCC->APB2PRSTR = before_reset | HE36_RCC_APB2RST_ADC1;
+    if ((HE36_RCC->APB2PRSTR & HE36_RCC_APB2RST_ADC1) == 0u) {
+        he36_adc_failure_report(HE36_ADC_FAIL_ADC_REINITIALIZE);
         return -1;
     }
+    HE36_RCC->APB2PRSTR = before_reset & ~HE36_RCC_APB2RST_ADC1;
+    if ((HE36_RCC->APB2PRSTR & HE36_RCC_APB2RST_ADC1) != 0u) {
+        he36_adc_failure_report(HE36_ADC_FAIL_ADC_REINITIALIZE);
+        return -1;
+    }
+    HE36_ADC1->CTLR1 = 0u;
+    HE36_ADC1->CTLR2 = 0u;
+#ifdef HE36_FAST_SCAN
+    HE36_ADC1->SAMPTR1 = 0x00924924u;
+    HE36_ADC1->SAMPTR2 = 0x24924924u;
+#else
+    HE36_ADC1->SAMPTR1 = 0x00FFFFFFu;
+    HE36_ADC1->SAMPTR2 = 0x3FFFFFFFu;
+#endif
+    for (unsigned i = 0; i < s_count; ++i) {
+        adc_set_sample_time(s_channels[i], s_sample_code);
+    }
+    HE36_ADC1->RSQR1 = s_timer_sequence.rsqr1;
+    HE36_ADC1->RSQR2 = s_timer_sequence.rsqr2;
+    HE36_ADC1->RSQR3 = s_timer_sequence.rsqr3;
+    HE36_ADC1->CTLR2 = HE36_ADC_CTLR2_ADON;
+    adc_busy_wait_short();
+    HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_RSTCAL;
+    if (adc_wait_clear(HE36_ADC_CTLR2_RSTCAL,
+                       HE36_ADC_FAIL_CAL_RESET_TIMEOUT) != 0) {
+        return -1;
+    }
+    HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_CAL;
+    if (adc_wait_clear(HE36_ADC_CTLR2_CAL,
+                       HE36_ADC_FAIL_CAL_TIMEOUT) != 0) {
+        return -1;
+    }
+    adc_timer_update_ctlr2(
+        HE36_ADC_CTLR2_CONT |
+        HE36_ADC_CTLR2_EXTSEL_MASK |
+        HE36_ADC_CTLR2_EXTTRIG |
+        HE36_ADC_CTLR2_SWSTART,
+
+        HE36_ADC_CTLR2_DMA |
+        HE36_ADC_CTLR2_EXTSEL_T4_CC4
+    );
+
+    HE36_ADC1->CTLR1 = HE36_ADC_CTLR1_SCAN;
+    if (HE36_ADC1->RSQR1 != s_timer_sequence.rsqr1 ||
+        HE36_ADC1->RSQR2 != s_timer_sequence.rsqr2 ||
+        HE36_ADC1->RSQR3 != s_timer_sequence.rsqr3 ||
+        (HE36_ADC1->CTLR2 & (HE36_ADC_CTLR2_ADON | HE36_ADC_CTLR2_DMA |
+                             HE36_ADC_CTLR2_EXTSEL_MASK |
+                             HE36_ADC_CTLR2_EXTTRIG | HE36_ADC_CTLR2_CONT)) !=
+            (HE36_ADC_CTLR2_ADON | HE36_ADC_CTLR2_DMA |
+             HE36_ADC_CTLR2_EXTSEL_T4_CC4) ||
+        (HE36_ADC1->CTLR1 & HE36_ADC_CTLR1_SCAN) == 0u) {
+        he36_adc_failure_report(HE36_ADC_FAIL_ADC_CONFIGURATION);
+        return -1;
+    }
+    s_calibration = 0u;
+    return 0;
+}
+#endif
+
+int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *buffer,
+                  uint8_t sample_code, uint16_t settle_us)
+{
+    if (channels == 0 || buffer == 0 || count == 0u || count > HE36_ADC_MAX_SEQUENCE ||
+        sample_code > HE36_ADC_SMP_239_5) {
+        he36_adc_failure_report(HE36_ADC_FAIL_DMA_CONFIGURATION);
+        return -1;
+    }
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    if (settle_us == 0u || settle_us > HE36_ADC_TIMER_MAX_SETTLE_US) {
+        he36_adc_failure_report(HE36_ADC_FAIL_TIMER_PLAN);
+        return -1;
+    }
+#endif
 
     for (unsigned i = 0; i < count; i++) {
         char port;
         uint8_t pin;
 
         if (channels[i] > 15u || !he36_adc_channel_pin(channels[i], &port, &pin)) {
+            he36_adc_failure_report(HE36_ADC_FAIL_ADC_CONFIGURATION);
             return -1;
         }
+    }
+
+    he36_adc_sequence_regs_t sequence;
+    if (he36_adc_sequence_pack(channels, count, &sequence) != 0) {
+        he36_adc_failure_report(HE36_ADC_FAIL_ADC_CONFIGURATION);
+        return -1;
     }
 
     s_buffer = buffer;
     s_count = count;
     s_errors = 0u;
     s_calibration = 0u;
+#ifdef HE36_ADC_TIMER_TRIGGERED
+#endif
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    memcpy(s_channels, channels, count);
+    s_sample_code = sample_code;
+    s_settle_us = settle_us;
+    s_timer_sequence = sequence;
+    s_timer_state = HE36_ADC_TX_IDLE;
+    s_timer_started = 0;
+#endif
 
     /* Clocks: ADC1 on APB2, DMA1 on AHB, and the GPIO ports behind the inputs. */
     HE36_RCC->APB2PCENR |= HE36_RCC_APB2_ADC1EN;
@@ -132,43 +426,54 @@ int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *bu
 
     uint32_t cfgr0 = HE36_RCC->CFGR0;
     cfgr0 &= ~HE36_RCC_CFGR0_ADCPRE_MASK;
-#ifdef HE36_RGB_EFFECTS
-    /* HE30 v0.28 uses PCLK2 / 6 with PCLK2 at 72 MHz. The LEDs use APB1. */
+#if defined(HE36_ADC_SETTLED_SCAN) || defined(HE36_RGB_EFFECTS)
+    /* Keep PCLK2 at 72 MHz and ADC1 at 12 MHz for the settled scanner. */
     cfgr0 = (cfgr0 & ~HE36_RCC_CFGR0_PPRE2_MASK) |
         HE36_RCC_CFGR0_PPRE2_DIV2 | HE36_RCC_CFGR0_ADCPRE_DIV6;
 #else
-    /* Keep the existing 18 MHz configuration for the other build variants. */
+    /* Retained legacy divider; this configuration needs a separate audit. */
     cfgr0 |= HE36_RCC_CFGR0_ADCPRE_DIV8;
 #endif
     HE36_RCC->CFGR0 = cfgr0;
+
+#if defined(HE36_FAST_SCAN) && \
+    (defined(HE36_ADC_SETTLED_SCAN) || defined(HE36_RGB_EFFECTS))
+    const uint32_t adc_hz = he36_adc_clock_hz();
+#if defined(HE36_FOUNDATION_APP)
+    const uint32_t tick_hz = SystemCoreClock / 8u;
+#else
+    const uint32_t tick_hz = 1000000u; /* he36_micros() timebase */
+#endif
+    if (!adc_hz || !tick_hz) {
+        he36_adc_failure_report(HE36_ADC_FAIL_ADC_CLOCK);
+        return -1;
+    }
+
+    /* Round upward once during init; the scan loop only does integer compares. */
+    s_rank_ticks = (uint32_t)(
+        ((uint64_t)k_adc_rank_cycles[sample_code] * tick_hz + adc_hz - 1u) /
+        adc_hz);
+#endif
 
     /* Reset the converter into a known state. */
     HE36_ADC1->CTLR1 = 0u;
     HE36_ADC1->CTLR2 = 0u;
 
+    /* Initialise all channels to the historical build default before the
+     * selected sensor channels receive their validated test override. */
 #ifdef HE36_FAST_SCAN
-#ifdef HE36_RGB_EFFECTS
-    /* SMP=1: 7.5 sample clocks plus 12.5 conversion clocks at 12 MHz. */
-    HE36_ADC1->SAMPTR1 = 0x00249249u;
-    HE36_ADC1->SAMPTR2 = 0x09249249u;
-#elif defined(HE36_FOUNDATION_APP)
-    /* SMP=2: 13.5 sample clocks plus 12.5 conversion clocks. */
-    HE36_ADC1->SAMPTR1 = 0x00492492u;
-    HE36_ADC1->SAMPTR2 = 0x12492492u;
-#else
     HE36_ADC1->SAMPTR1 = 0x00924924u;
     HE36_ADC1->SAMPTR2 = 0x24924924u;
-#endif
 #else
-    /* Long sampling time makes the reading insensitive to source impedance. */
-    HE36_ADC1->SAMPTR1 = 0x00FFFFFFu; /* SMP10..SMP17 */
-    HE36_ADC1->SAMPTR2 = 0x3FFFFFFFu; /* SMP0..SMP9   */
+    HE36_ADC1->SAMPTR1 = 0x00FFFFFFu;
+    HE36_ADC1->SAMPTR2 = 0x3FFFFFFFu;
 #endif
-
     for (unsigned i = 0; i < count; i++) {
-        adc_set_rank(i + 1u, channels[i]);
+        adc_set_sample_time(channels[i], sample_code);
     }
-    HE36_ADC1->RSQR1 = HE36_ADC_RSQR1_L(count - 1u);
+    HE36_ADC1->RSQR1 = sequence.rsqr1;
+    HE36_ADC1->RSQR2 = sequence.rsqr2;
+    HE36_ADC1->RSQR3 = sequence.rsqr3;
 
     /*
      * Order matters: power the converter up and calibrate it *before* the
@@ -182,9 +487,11 @@ int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *bu
     int calibrated = 0;
 
     HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_RSTCAL;
-    if (adc_wait_clear(HE36_ADC_CTLR2_RSTCAL) == 0) {
+    if (adc_wait_clear(HE36_ADC_CTLR2_RSTCAL,
+                       HE36_ADC_FAIL_CAL_RESET_TIMEOUT) == 0) {
         HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_CAL;
-        calibrated = (adc_wait_clear(HE36_ADC_CTLR2_CAL) == 0);
+        calibrated = (adc_wait_clear(HE36_ADC_CTLR2_CAL,
+                                     HE36_ADC_FAIL_CAL_TIMEOUT) == 0);
     }
     /*
      * A failed calibration is not fatal here: the scan still runs and the error
@@ -193,24 +500,71 @@ int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *bu
      */
     s_calibration = calibrated ? (uint16_t)(HE36_ADC1->RDATAR & 0x0FFFu) : 0u;
 
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    /* Configure TIM4 as a stopped one-pulse source for regular ADC triggers. */
+    HE36_RCC->APB1PCENR |= HE36_RCC_APB1_TIM4EN;
+    HE36_TIM4->CTLR1 = 0u;
+    HE36_TIM4->CTLR2 = 0u;
+    HE36_TIM4->DMAINTENR = 0u;
+    HE36_TIM4->CCER = 0u;
+    HE36_TIM4->CHCTLR2 = 0u;
+    adc_timer_update_ctlr2(
+        HE36_ADC_CTLR2_CONT |
+        HE36_ADC_CTLR2_EXTSEL_MASK |
+        HE36_ADC_CTLR2_EXTTRIG |
+        HE36_ADC_CTLR2_SWSTART,
+
+        HE36_ADC_CTLR2_DMA |
+        HE36_ADC_CTLR2_EXTSEL_T4_CC4
+    );
+
+    HE36_ADC1->CTLR1 = HE36_ADC_CTLR1_SCAN;
+    const uint32_t ppre1 = (HE36_RCC->CFGR0 & HE36_RCC_CFGR0_PPRE1_MASK) >> 8u;
+    const uint32_t apb1_div = ppre1 < 4u ? 1u : (2u << (ppre1 - 4u));
+    const uint32_t apb1_hz = SystemCoreClock / apb1_div;
+    const uint32_t tim4_hz = apb1_div == 1u ? apb1_hz : (2u * apb1_hz);
+    const uint32_t timer_adc_hz = he36_adc_clock_hz();
+    he36_adc_timer_plan_t timer_plan;
+    if (he36_adc_timer_plan_make(sample_code, settle_us, timer_adc_hz,
+                                 tim4_hz, &timer_plan) != 0) {
+        he36_adc_failure_report(HE36_ADC_FAIL_TIMER_PLAN);
+        return -1;
+    }
+    s_timer_trigger_hz = timer_plan.trigger_hz;
+#ifdef HE36_SCAN_DIAGNOSTICS
+    s_timer_hz = tim4_hz;
+#endif
+    HE36_TIM4->PSC = timer_plan.prescaler;
+    HE36_TIM4->ATRLR = timer_plan.autoreload;
+    HE36_TIM4->CH4CVR = timer_plan.compare;
+    HE36_TIM4->CHCTLR2 = HE36_TIM_OC4_PWM2;
+    HE36_TIM4->CCER = HE36_TIM_CC4E;
+    HE36_TIM4->CTLR2 = HE36_TIM_TRGO_OC4REF;
+    HE36_TIM4->SWEVGR = HE36_TIM_UG;
+    HE36_TIM4->CNT = 0u;
+    HE36_TIM4->CTLR1 = HE36_TIM_OPM;
+    s_timer_started = 0;
+    if (HE36_TIM4->PSC != timer_plan.prescaler ||
+        HE36_TIM4->ATRLR != timer_plan.autoreload ||
+        HE36_TIM4->CH4CVR != timer_plan.compare ||
+        HE36_TIM4->CHCTLR2 != HE36_TIM_OC4_PWM2 ||
+        (HE36_TIM4->CCER & HE36_TIM_CC4E) == 0u ||
+        (HE36_TIM4->CTLR2 & (7u << 4)) != HE36_TIM_TRGO_OC4REF ||
+        (HE36_TIM4->CTLR1 & HE36_TIM_OPM) == 0u ||
+        (HE36_TIM4->CTLR1 & HE36_TIM_CEN) != 0u) {
+        he36_adc_failure_report(HE36_ADC_FAIL_TIMER_CONFIGURATION);
+        return -1;
+    }
+#else
     /*
      * Free-running conversion: continuous mode with the DMA in circular mode,
-     * started once and never stopped. This is not a stylistic choice.
-     *
-     * Measured on this board (tools + src/app/main_adcprobe.c, 2026-02): a
-     * converter that is started, allowed to finish and then restarted with
-     * SWSTART completes only every other sequence - one attempt reports STRT=1,
-     * EOC never rises and the DMA channel is left with CNTR=12, i.e. zero
-     * transfers - whatever state is cleared in between (ADON, the flag registers
-     * or a fresh STRT wait). The same twelve channels converted singly (no scan,
-     * no DMA) always succeed, and a free-running circular scan completed 10 of
-     * 10 passes. So the unreliable operation is *starting a stopped converter
-     * sequence*, and the firmware never performs it.
+     * started once and never stopped. This remains the fallback path.
      */
     HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_DMA | HE36_ADC_CTLR2_CONT;
     HE36_ADC1->CTLR1 = HE36_ADC_CTLR1_SCAN;
+#endif
 
-    /* DMA1 channel 1: peripheral -> memory, half-word, memory increment. */
+    /* DMA1 channel 1: ADC1 -> memory, 16-bit transfers. */
     he36_dma_channel_regs_t *ch = HE36_DMA1_CH1;
 
     ch->CFGR = 0u;
@@ -218,23 +572,134 @@ int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *bu
     ch->PADDR = (uint32_t)&HE36_ADC1->RDATAR;
     ch->MADDR = (uint32_t)buffer;
     ch->CNTR = count;
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    ch->CFGR = HE36_DMA_CFGR_MINC | HE36_DMA_CFGR_PSIZE_HW |
+               HE36_DMA_CFGR_MSIZE_HW | HE36_DMA_CFGR_PL_HIGH;
+    if (ch->CNTR != count || ch->PADDR != (uint32_t)&HE36_ADC1->RDATAR ||
+        ch->MADDR != (uint32_t)buffer ||
+        (ch->CFGR & (HE36_DMA_CFGR_CIRC | HE36_DMA_CFGR_DIR |
+                     HE36_DMA_CFGR_MINC | HE36_DMA_CFGR_PSIZE_HW |
+                     HE36_DMA_CFGR_MSIZE_HW)) !=
+            (HE36_DMA_CFGR_MINC | HE36_DMA_CFGR_PSIZE_HW |
+             HE36_DMA_CFGR_MSIZE_HW)) {
+        he36_adc_failure_report(HE36_ADC_FAIL_DMA_CONFIGURATION);
+        return -1;
+    }
+#else
     ch->CFGR = HE36_DMA_CFGR_MINC | HE36_DMA_CFGR_CIRC | HE36_DMA_CFGR_PSIZE_HW |
                HE36_DMA_CFGR_MSIZE_HW | HE36_DMA_CFGR_PL_HIGH;
+#endif
     s_passes = 0u;
     s_running = 0;
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    /* Keep the planned trigger rate available to diagnostics. */
+#else
+    (void)settle_us;
+#endif
     return 0;
 }
 
 /*
- * Start free-running conversion. Called once; the converter is not stopped for
- * the lifetime of the image, so bank changes cost nothing but the sensor settle
- * time and a pass that is discarded while the DMA buffer still holds samples
- * from the previous bank.
+ * Start acquisition. Continuous-DMA mode runs for the image lifetime; timer
+ * mode resets/calibrates the ADC, then rearms one finite sequence per bank.
  */
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+static void adc_dma_irq_clear_pending(void)
+{
+    HE36_PFIC->IPRR[HE36_IRQ_DMA1_CH1 >> 5] = 1u << (HE36_IRQ_DMA1_CH1 & 31u);
+}
+
+void he36_adc_dma_irq_enable(void)
+{
+    __asm__ volatile("fence iorw,iorw" ::: "memory");
+    he36_irq_enable(HE36_IRQ_DMA1_CH1);
+}
+
+void he36_adc_dma_irq_disable(void)
+{
+    he36_irq_disable(HE36_IRQ_DMA1_CH1);
+    __asm__ volatile("fence iorw,iorw\n\t"
+                     ".option push\n\t.option arch, +zifencei\n\t"
+                     "fence.i\n\t.option pop" ::: "memory");
+}
+
+int he36_adc_dma_irq_start(void)
+{
+    /* Arm PFIC before CEN. Mask CPU delivery just for this handoff, so an
+     * unrelated IRQ cannot interrupt trigger validation or the CEN check. */
+    uint32_t previous;
+    const uint32_t mask = 0x88u;
+    __asm__ volatile("csrrc %0,0x800,%1" : "=r"(previous) : "r"(mask) : "memory");
+    he36_adc_dma_irq_enable();
+    const uint32_t line = 1u << (HE36_IRQ_DMA1_CH1 & 31u);
+    int result = -1;
+    if ((HE36_PFIC->ISR[HE36_IRQ_DMA1_CH1 >> 5] & line) != 0u) {
+        result = he36_adc_trigger_next();
+    } else {
+        he36_adc_failure_report(HE36_ADC_FAIL_IRQ_DELIVERY);
+    }
+    if (result != 0) {
+        he36_adc_dma_irq_disable();
+    }
+    __asm__ volatile("csrs 0x800,%0" :: "r"(previous & mask) : "memory");
+    return result;
+}
+
+/* Use the GNU machine-interrupt ABI with the existing QingKe startup. The
+ * compiler saves its context and returns with mret, as required by PFIC. */
+__attribute__((interrupt("machine")))
+void DMA1_Channel1_IRQHandler(void)
+{
+#ifdef HE36_SCAN_DIAGNOSTICS
+    const uint32_t start = HE36_SYSTICK->CNT_L;
+    g_he36_scan_counters.irq_entries++;
+#endif
+    /* HT may accompany TC, but a half transfer never authorizes collection. */
+    if ((HE36_DMA1->INTFR & (HE36_DMA_INTFR_TC1 | HE36_DMA_INTFR_TE1)) != 0u) {
+        he36_sensor_dma_irq();
+    }
+#ifdef HE36_SCAN_DIAGNOSTICS
+    he36_scan_timing_add(&g_he36_scan_timings.isr_body,
+                         HE36_SYSTICK->CNT_L - start);
+#endif
+}
+#endif
+
 int he36_adc_start(void)
 {
     he36_dma_channel_regs_t *ch = HE36_DMA1_CH1;
 
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    /* Establish ADC rank 1 from a peripheral reset before every acquisition
+     * start/recovery, then arm exactly one normal-mode sequence. */
+    HE36_TIM4->CTLR1 &= (uint16_t)~HE36_TIM_CEN;
+    adc_timer_update_ctlr2(HE36_ADC_CTLR2_EXTTRIG, 0u);
+    ch->CFGR &= ~HE36_DMA_CFGR_EN;
+    if (adc_timer_reinitialize() != 0) {
+        s_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        return -1;
+    }
+    if (adc_dma_arm_finite() != 0) {
+        s_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        return -1;
+    }
+    s_passes = 0u;
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    adc_dma_irq_clear_pending();
+#endif
+    adc_timer_update_ctlr2(0u, HE36_ADC_CTLR2_EXTTRIG);
+    if ((HE36_ADC1->CTLR2 & HE36_ADC_CTLR2_EXTTRIG) == 0u) {
+        s_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        he36_adc_failure_report(HE36_ADC_FAIL_ADC_CONFIGURATION);
+        return -1;
+    }
+    s_running = 1;
+    s_timer_state = HE36_ADC_TX_ARMED;
+    s_timer_started = 0;
+#else
     ch->CFGR &= ~HE36_DMA_CFGR_EN;
     HE36_DMA1->INTFCR = 0x0Fu;
     ch->MADDR = (uint32_t)s_buffer;
@@ -245,13 +710,17 @@ int he36_adc_start(void)
 #endif
     s_passes = 0u;
     ch->CFGR |= HE36_DMA_CFGR_EN;
-    /* ADON is written again so a stop/start cycle re-powers the converter. */
-    HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_ADON;
-    adc_busy_wait_short();
+    if (he36_adc_power_on_required(HE36_ADC1->CTLR2,
+                                  HE36_ADC_CTLR2_ADON)) {
+        HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_ADON;
+        adc_busy_wait_short();
+    }
     HE36_ADC1->CTLR2 |= HE36_ADC_CTLR2_SWSTART;
     s_running = 1;
+#endif
     return 0;
 }
+
 
 /*
  * Non-blocking: consume the transfer-complete flag if the DMA has wrapped since
@@ -260,15 +729,25 @@ int he36_adc_start(void)
  */
 uint32_t he36_adc_passes(void)
 {
-#ifdef HE36_FAST_SCAN
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    /* The finite acquisition API owns completion and error flags. */
+    return s_passes;
+#elif defined(HE36_FAST_SCAN)
     const uint32_t flags = HE36_DMA1->INTFR & (HE36_DMA_INTFR_HT1 | HE36_DMA_INTFR_TC1);
+#ifdef HE36_SCAN_DIAGNOSTICS
+    s_last_boundary_flags = flags;
+#endif
     if (flags) {
         HE36_DMA1->INTFCR = flags;
         s_passes += (flags & HE36_DMA_INTFR_HT1 ? 1u : 0u) +
                     (flags & HE36_DMA_INTFR_TC1 ? 1u : 0u);
     }
 #else
-    if ((HE36_DMA1->INTFR & HE36_DMA_INTFR_TC1) != 0u) {
+    const uint32_t flags = HE36_DMA1->INTFR & HE36_DMA_INTFR_TC1;
+#ifdef HE36_SCAN_DIAGNOSTICS
+    s_last_boundary_flags = flags;
+#endif
+    if (flags != 0u) {
         HE36_DMA1->INTFCR = HE36_DMA_INTFCR_CTC1 | HE36_DMA_INTFCR_CGIF1;
         s_passes++;
     }
@@ -276,13 +755,187 @@ uint32_t he36_adc_passes(void)
     return s_passes;
 }
 
+#ifdef HE36_SCAN_DIAGNOSTICS
+uint32_t he36_adc_last_boundary_flags(void) { return s_last_boundary_flags; }
+#endif
+
+#ifdef HE36_ADC_TIMER_TRIGGERED
+static int adc_timer_incomplete(void)
+{
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    /* A completion IRQ cannot leave this transaction waiting for a poll. */
+    s_errors++;
+    s_timer_state = HE36_ADC_TX_FAULT;
+    g_he36_scan_counters.sync_errors++;
+    he36_adc_failure_report(HE36_ADC_FAIL_IRQ_COMPLETION);
+    return -1;
+#else
+    return 0;
+#endif
+}
+
+int he36_adc_timer_collect(uint16_t *destination)
+{
+    if (!s_running || destination == 0 ||
+        s_timer_state == HE36_ADC_TX_FAULT ||
+        s_timer_state == HE36_ADC_TX_IDLE) {
+        he36_adc_failure_report(HE36_ADC_FAIL_TRANSACTION_STATE);
+        return -1;
+    }
+    if (s_timer_state == HE36_ADC_TX_DONE) {
+        if ((HE36_DMA1->INTFR & ADC_TIMER_DMA_FLAGS) != 0u ||
+            (HE36_TIM4->INTFR & ADC_TIMER_CC4IF) != 0u) {
+            s_errors++;
+            s_timer_state = HE36_ADC_TX_FAULT;
+            he36_adc_failure_report(HE36_ADC_FAIL_DMA_FLAGS);
+            HE36_DMA1->INTFCR = 0x0Fu;
+            HE36_TIM4->INTFR = 0u;
+            return -1;
+        }
+        return adc_timer_incomplete();
+    }
+
+    if (s_timer_state == HE36_ADC_TX_ARMED && !s_timer_started) {
+        he36_adc_failure_report(HE36_ADC_FAIL_TRIGGER_STATE);
+        return -1;
+    }
+#ifdef HE36_SCAN_DIAGNOSTICS
+    const uint32_t observed_at = HE36_SYSTICK->CNT_L;
+#endif
+    uint32_t flags;
+    uint32_t remaining;
+    uint32_t timer_flags;
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    unsigned attempts = 4u; /* Allow register propagation without spinning in the ISR. */
+#else
+    unsigned attempts = 1u;
+#endif
+    do {
+        const uint32_t flags_before = HE36_DMA1->INTFR & ADC_TIMER_DMA_FLAGS;
+        const uint32_t remaining_before = HE36_DMA1_CH1->CNTR;
+        const uint32_t timer_flags_before = HE36_TIM4->INTFR & ADC_TIMER_CC4IF;
+        flags = HE36_DMA1->INTFR & ADC_TIMER_DMA_FLAGS;
+        remaining = HE36_DMA1_CH1->CNTR;
+        timer_flags = HE36_TIM4->INTFR & ADC_TIMER_CC4IF;
+        if (flags_before == flags && remaining_before == remaining &&
+            timer_flags_before == timer_flags) {
+            break;
+        }
+    } while (--attempts != 0u);
+    if (attempts == 0u) {
+        return adc_timer_incomplete();
+    }
+    const int dma_enabled =
+        (HE36_DMA1_CH1->CFGR & HE36_DMA_CFGR_EN) != 0u;
+    const int compare_seen = timer_flags != 0u;
+    he36_adc_tx_fault_t fault = HE36_ADC_TX_FAULT_NONE;
+    const he36_adc_tx_result_t result = he36_adc_tx_validate(
+        &s_timer_state, flags,
+        HE36_DMA_INTFR_GIF1, HE36_DMA_INTFR_HT1,
+        HE36_DMA_INTFR_TC1, HE36_DMA_INTFR_TE1,
+        ADC_TIMER_DMA_FLAGS, remaining, s_count, dma_enabled, compare_seen,
+        &fault);
+    if (result == HE36_ADC_TX_INVALID) {
+        s_errors++;
+        he36_adc_failure_reason_t reason = HE36_ADC_FAIL_TRANSACTION_STATE;
+        switch (fault) {
+        case HE36_ADC_TX_FAULT_FLAGS: reason = HE36_ADC_FAIL_DMA_FLAGS; break;
+        case HE36_ADC_TX_FAULT_PRETRIGGER_PROGRESS:
+            reason = HE36_ADC_FAIL_PRETRIGGER_PROGRESS; break;
+        case HE36_ADC_TX_FAULT_COUNT: reason = HE36_ADC_FAIL_DMA_COUNT; break;
+        case HE36_ADC_TX_FAULT_DMA_DISABLED:
+            reason = HE36_ADC_FAIL_DMA_DISABLED; break;
+        case HE36_ADC_TX_FAULT_COMPLETION:
+            reason = HE36_ADC_FAIL_DMA_TRANSFER; break;
+        case HE36_ADC_TX_FAULT_HALF: reason = HE36_ADC_FAIL_DMA_FLAGS; break;
+        case HE36_ADC_TX_FAULT_ARGUMENT:
+        case HE36_ADC_TX_FAULT_STATE:
+        case HE36_ADC_TX_FAULT_NONE:
+        default: break;
+        }
+#ifdef HE36_SCAN_DIAGNOSTICS
+        if ((flags & HE36_DMA_INTFR_TE1) != 0u) {
+            g_he36_scan_counters.dma_errors++;
+        } else {
+            g_he36_scan_counters.sync_errors++;
+        }
+        if (fault == HE36_ADC_TX_FAULT_PRETRIGGER_PROGRESS) {
+            g_he36_scan_counters.unexpected_triggers++;
+        }
+#endif
+        he36_adc_failure_report(reason);
+        HE36_DMA1->INTFCR = 0x0Fu;
+        HE36_TIM4->INTFR = 0u;
+        return -1;
+    }
+    if (result != HE36_ADC_TX_COMPLETE) {
+        return adc_timer_incomplete();
+    }
+
+    /* TC plus CNTR==0 proves the finite transfer; stop the trigger before
+     * clearing its compare flag or copying data. */
+#ifdef HE36_SCAN_DIAGNOSTICS
+    s_last_boundary_flags = flags;
+    he36_scan_timing_add(&g_he36_scan_timings.snapshot_validation,
+                         HE36_SYSTICK->CNT_L - observed_at);
+    he36_scan_timing_add(&g_he36_scan_timings.arm_to_observation,
+                         observed_at - s_timer_armed_at);
+#endif
+    HE36_TIM4->CTLR1 &= (uint16_t)~HE36_TIM_CEN;
+    HE36_TIM4->INTFR = 0u;
+    HE36_DMA1_CH1->CFGR &= ~HE36_DMA_CFGR_EN;
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    __asm__ volatile("fence iorw,iorw" ::: "memory");
+#endif
+#ifdef HE36_SCAN_DIAGNOSTICS
+    const uint32_t copy_start = HE36_SYSTICK->CNT_L;
+#endif
+    for (unsigned i = 0; i < s_count; ++i) {
+        destination[i] = s_buffer[i];
+    }
+#ifdef HE36_SCAN_DIAGNOSTICS
+    he36_scan_timing_add(&g_he36_scan_timings.copying,
+                         HE36_SYSTICK->CNT_L - copy_start);
+#endif
+    HE36_DMA1->INTFCR = 0x0Fu;
+    s_passes++;
+    return 1;
+}
+
+int he36_adc_timer_rearm(void)
+{
+    if (!s_running || s_timer_state != HE36_ADC_TX_DONE) {
+        return -1;
+    }
+    if ((HE36_DMA1->INTFR & ADC_TIMER_DMA_FLAGS) != 0u ||
+        HE36_TIM4->CNT != 0u ||
+        (HE36_TIM4->INTFR & ADC_TIMER_CC4IF) != 0u ||
+        HE36_DMA1_CH1->CNTR != 0u ||
+        (HE36_DMA1_CH1->CFGR & HE36_DMA_CFGR_EN) != 0u) {
+        s_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        he36_adc_failure_report(HE36_ADC_FAIL_REARM_STATE);
+        return -1;
+    }
+    /* The one-pulse compare already completed; rearm only the sequence DMA.
+     * Triggering for the next bank is a separate operation after selection. */
+    if (adc_dma_arm_finite() != 0) {
+        s_timer_state = HE36_ADC_TX_FAULT;
+        return -1;
+    }
+    s_timer_state = HE36_ADC_TX_ARMED;
+    s_timer_started = 0;
+    return 0;
+}
+#endif
+
 #ifdef HE36_FAST_SCAN
-#ifndef HE36_RGB_EFFECTS
+#if !defined(HE36_ADC_SETTLED_SCAN) && !defined(HE36_RGB_EFFECTS)
 uint32_t he36_adc_pass_age_us(void)
 {
     const uint32_t left = HE36_DMA1_CH1->CNTR;
     const uint32_t pass_left = left > s_count ? left - s_count : left;
-    /* 54 ADC clocks per rank at 18 MHz; include the rank still converting. */
+    /* Legacy estimate retained only for the non-settled scanner. */
 #ifdef HE36_FOUNDATION_APP
     return ((s_count - pass_left + 1u) * 26u + 17u) / 18u;
 #else
@@ -291,34 +944,54 @@ uint32_t he36_adc_pass_age_us(void)
 }
 #endif
 
-#ifdef HE36_RGB_EFFECTS
-int he36_adc_copy_settled_pass(uint16_t *destination, uint32_t selected_at, uint32_t settle)
-#else
-int he36_adc_copy_last_pass(uint16_t *destination)
-#endif
+#if defined(HE36_ADC_SETTLED_SCAN) || defined(HE36_RGB_EFFECTS)
+int he36_adc_copy_settled_pass(uint16_t *destination, uint32_t selected_at,
+                               uint32_t settle)
 {
-#ifdef HE36_RGB_EFFECTS
+#ifdef HE36_FOUNDATION_APP
     const uint32_t elapsed = HE36_SYSTICK->CNT_L - selected_at;
+#else
+    const uint32_t elapsed = (uint32_t)he36_micros() - selected_at;
 #endif
     const uint32_t before = HE36_DMA1_CH1->CNTR;
     if (!before || before > 2u * s_count) {
-        return 0;
+        return -1;
     }
-#ifdef HE36_RGB_EFFECTS
     const unsigned remaining = before > s_count ? before - s_count : before;
-    if (!he36_adc_pass_settled(elapsed, settle, s_count, remaining)) {
+    if (!he36_adc_pass_settled(elapsed, settle, s_count, remaining, s_rank_ticks)) {
         return 0;
     }
-#endif
+
+    /* Copy only the inactive DMA half, then reject a concurrent boundary or
+     * a DMA position change that could have made the snapshot incoherent. */
     const unsigned offset = before > s_count ? s_count : 0u;
     for (unsigned i = 0; i < s_count; ++i) {
         destination[i] = s_buffer[offset + i];
     }
     const uint32_t after = HE36_DMA1_CH1->CNTR;
-    const uint32_t boundary = HE36_DMA1->INTFR & (HE36_DMA_INTFR_HT1 | HE36_DMA_INTFR_TC1);
+    const uint32_t boundary = HE36_DMA1->INTFR &
+        (HE36_DMA_INTFR_HT1 | HE36_DMA_INTFR_TC1);
+    return !boundary && after && after <= before &&
+           (after > s_count) == (before > s_count) ? 1 : -1;
+}
+#else
+int he36_adc_copy_last_pass(uint16_t *destination)
+{
+    const uint32_t before = HE36_DMA1_CH1->CNTR;
+    if (!before || before > 2u * s_count) {
+        return 0;
+    }
+    const unsigned offset = before > s_count ? s_count : 0u;
+    for (unsigned i = 0; i < s_count; ++i) {
+        destination[i] = s_buffer[offset + i];
+    }
+    const uint32_t after = HE36_DMA1_CH1->CNTR;
+    const uint32_t boundary = HE36_DMA1->INTFR &
+        (HE36_DMA_INTFR_HT1 | HE36_DMA_INTFR_TC1);
     return !boundary && after && after <= before &&
            (after > s_count) == (before > s_count);
 }
+#endif
 #endif
 
 /*
@@ -343,13 +1016,61 @@ int he36_adc_wait(uint32_t timeout_us)
 
 void he36_adc_stop(void)
 {
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    he36_adc_dma_irq_disable();
+#endif
+#ifdef HE36_ADC_TIMER_TRIGGERED
+    HE36_TIM4->CTLR1 &= (uint16_t)~HE36_TIM_CEN;
+    adc_timer_update_ctlr2(HE36_ADC_CTLR2_EXTTRIG | HE36_ADC_CTLR2_SWSTART |
+                           HE36_ADC_CTLR2_ADON, 0u);
+    s_timer_state = HE36_ADC_TX_IDLE;
+    s_timer_started = 0;
+#else
     HE36_ADC1->CTLR2 &= ~(HE36_ADC_CTLR2_SWSTART | HE36_ADC_CTLR2_ADON);
+#endif
     HE36_DMA1_CH1->CFGR &= ~HE36_DMA_CFGR_EN;
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    HE36_DMA1_CH1->CFGR &= ~(HE36_DMA_CFGR_TCIE | HE36_DMA_CFGR_TEIE);
+    HE36_DMA1->INTFCR = ADC_TIMER_DMA_FLAGS;
+    adc_dma_irq_clear_pending();
+#endif
     s_running = 0;
 }
 
 int he36_adc_running(void) { return s_running; }
 uint32_t he36_adc_errors_live(void) { return s_errors; }
+
+#ifdef HE36_ADC_TIMER_TRIGGERED
+uint32_t he36_adc_trigger_hz(void) { return s_timer_trigger_hz; }
+#ifdef HE36_SCAN_DIAGNOSTICS
+uint32_t he36_adc_timer_clock_hz(void) { return s_timer_hz; }
+uint32_t he36_adc_timer_armed_at(void) { return s_timer_armed_at; }
+#endif
+int he36_adc_trigger_next(void)
+{
+    if (!s_running || s_timer_state != HE36_ADC_TX_ARMED ||
+        s_timer_started) {
+        s_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        he36_adc_failure_report(HE36_ADC_FAIL_TRIGGER_STATE);
+        return -1;
+    }
+    if ((HE36_DMA1->INTFR & ADC_TIMER_DMA_FLAGS) != 0u ||
+        HE36_DMA1_CH1->CNTR != s_count ||
+        (HE36_DMA1_CH1->CFGR & HE36_DMA_CFGR_EN) == 0u) {
+        s_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        he36_adc_failure_report(HE36_ADC_FAIL_REARM_STATE);
+        return -1;
+    }
+    if (adc_timer_arm() != 0) {
+        s_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        return -1;
+    }
+    return 0;
+}
+#endif
 
 uint32_t he36_adc_clock_hz(void)
 {

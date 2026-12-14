@@ -110,7 +110,9 @@ static void clock_program_pll(const he36_clock_plan_t *plan)
 
     cfgr |= (presc_code(plan->ahb_div) << 4);
     cfgr |= (presc_code(plan->apb1_div) << 8);
-#ifdef HE36_RGB_EFFECTS
+#if defined(HE36_RGB_EFFECTS) || \
+    (defined(HE36_FAST_SCAN) && defined(HE36_FOUNDATION_APP))
+    /* APB2 / 2 keeps the ADC input clock within the intended 12 MHz setup. */
     cfgr |= HE36_RCC_CFGR0_PPRE2_DIV2;
 #else
     cfgr |= (presc_code(plan->apb2_div) << 11);

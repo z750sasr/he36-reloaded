@@ -89,6 +89,65 @@ static RGB_CODE unsigned heading(unsigned x, unsigned y)
     return x < 128u ? 128u - angle : angle;
 }
 
+#ifdef HE36_RGB_SMOOTH_30FPS
+/* 256 phase bins per cycle. Store the rising half and mirror it at the peak. */
+static const RGB_DATA uint16_t s_cosine[] = {
+    0, 10, 39, 89, 158, 246, 355, 482,
+    630, 796, 982, 1187, 1411, 1654, 1915, 2196,
+    2494, 2811, 3146, 3499, 3869, 4257, 4662, 5084,
+    5522, 5977, 6448, 6935, 7438, 7956, 8488, 9036,
+    9597, 10173, 10762, 11365, 11980, 12608, 13248, 13900,
+    14563, 15237, 15922, 16616, 17321, 18035, 18758, 19489,
+    20228, 20975, 21728, 22489, 23256, 24028, 24806, 25588,
+    26375, 27166, 27960, 28756, 29556, 30357, 31160, 31963,
+    32767, 33572, 34375, 35178, 35979, 36779, 37575, 38369,
+    39160, 39947, 40729, 41507, 42279, 43046, 43807, 44560,
+    45307, 46046, 46777, 47500, 48214, 48919, 49613, 50298,
+    50972, 51635, 52287, 52927, 53555, 54170, 54773, 55362,
+    55938, 56499, 57047, 57579, 58097, 58600, 59087, 59558,
+    60013, 60451, 60873, 61278, 61666, 62036, 62389, 62724,
+    63041, 63339, 63620, 63881, 64124, 64348, 64553, 64739,
+    64905, 65053, 65180, 65289, 65377, 65446, 65496, 65525,
+};
+
+RGB_CODE uint16_t he36_rgb_breathing(uint16_t phase)
+{
+    const unsigned rise = phase <= 32768u ? phase : 65536u - phase;
+    const unsigned index = rise >> 8;
+    if (index == 128u)
+        return UINT16_MAX;
+    const unsigned a = s_cosine[index];
+    const unsigned b = index == 127u ? UINT16_MAX : s_cosine[index + 1u];
+    return (uint16_t)(a + ((b - a) * (rise & 255u) + 128u) / 256u);
+}
+
+/* For breathing, 512 phase units per cycle at rate/100 units per ms. */
+he36_rgb_frame_t he36_rgb_prepare(const he36_rgb_settings_t *settings, uint64_t elapsed_ms)
+{
+    static const uint8_t rates[] = {3, 16, 24, 32, 44, 10};
+    const unsigned rate = rates[settings->speed - 1u];
+    const uint32_t time = (uint32_t)(elapsed_ms * rate / 100u);
+    uint16_t breathing = UINT16_MAX;
+    if (settings->mode == HE36_RGB_BREATHING) {
+        const unsigned cycle_ms = (unsigned)(elapsed_ms % 51200u);
+        const uint16_t phase = (uint16_t)(cycle_ms * rate * 32u / 25u);
+        breathing = he36_rgb_breathing(phase);
+    }
+    return (he36_rgb_frame_t){
+        .time = time,
+        .motion = settings->flags & HE36_RGB_REVERSE ? 0u - time : time,
+        .rate = (uint8_t)rate,
+        .breathing = breathing,
+    };
+}
+
+RGB_CODE he36_led_rgb_t he36_rgb_effect(const he36_rgb_settings_t *settings,
+                                                 const he36_rgb_pixel_t *pixel,
+                                                 const he36_rgb_frame_t *frame, unsigned level)
+{
+    const unsigned time = frame->time, rate = frame->rate, motion = frame->motion;
+    const unsigned reverse = settings->flags & HE36_RGB_REVERSE;
+#else
 RGB_CODE he36_led_rgb_t he36_rgb_effect(const he36_rgb_settings_t *settings,
                                        const he36_rgb_pixel_t *pixel, uint32_t ms)
 {
@@ -99,6 +158,7 @@ RGB_CODE he36_led_rgb_t he36_rgb_effect(const he36_rgb_settings_t *settings,
     const unsigned time = tick / 4u * rate + tick % 4u * rate / 4u;
     const unsigned reverse = settings->flags & HE36_RGB_REVERSE;
     const unsigned motion = reverse ? 0u - time : time;
+#endif
     const unsigned x = pixel->x;
     const unsigned y = pixel->y;
     he36_led_rgb_t color = settings->color;
@@ -114,8 +174,10 @@ RGB_CODE he36_led_rgb_t he36_rgb_effect(const he36_rgb_settings_t *settings,
     case HE36_RGB_STATIC:
         break;
     case HE36_RGB_BREATHING:
+#ifndef HE36_RGB_SMOOTH_30FPS
         light = triangle(time / 2u);
         light = (light * light + 127u) / 255u;
+#endif
         break;
     case HE36_RGB_FLOWERS:
         color = hue_color(hash(pixel->index + (time >> 8u)) + time);
@@ -207,11 +269,22 @@ RGB_CODE he36_led_rgb_t he36_rgb_effect(const he36_rgb_settings_t *settings,
     if (settings->flags & HE36_RGB_RAINBOW) {
         color = hue_color(motion + x + y / 2u);
     }
+#ifdef HE36_RGB_SMOOTH_30FPS
+    const uint32_t intensity = settings->mode == HE36_RGB_BREATHING ? frame->breathing : light * 257u;
+    const uint32_t scale = intensity * level;
+    const uint32_t maximum = UINT16_MAX * 100u;
+    return (he36_led_rgb_t){
+        (uint8_t)((color.r * scale + maximum / 2u) / maximum),
+        (uint8_t)((color.g * scale + maximum / 2u) / maximum),
+        (uint8_t)((color.b * scale + maximum / 2u) / maximum),
+    };
+#else
     return (he36_led_rgb_t){
         (uint8_t)((color.r * light + 127u) / 255u),
         (uint8_t)((color.g * light + 127u) / 255u),
         (uint8_t)((color.b * light + 127u) / 255u),
     };
+#endif
 }
 
 RGB_CODE uint16_t he36_rgb_fx_peak(uint16_t peak, uint8_t key)

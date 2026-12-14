@@ -19,8 +19,38 @@
 #define HE36_ADC_H
 
 #include <stdint.h>
+#include "he36_adc_failure.h"
 
 #define HE36_ADC_MAX_SEQUENCE 16u
+
+#ifdef HE36_ADC_TIMER_TRIGGERED
+uint32_t he36_adc_trigger_hz(void);
+#ifdef HE36_SCAN_DIAGNOSTICS
+uint32_t he36_adc_timer_clock_hz(void);
+uint32_t he36_adc_timer_armed_at(void);
+#endif
+/* Collect a finite normal-mode DMA transaction. Returns 1 for complete or
+ * -1 for fault. Only the foreground backend can return 0 for pending. */
+int he36_adc_timer_collect(uint16_t *destination);
+/* Arm one new 12-rank transaction after the prior transaction has completed. */
+int he36_adc_timer_rearm(void);
+int he36_adc_trigger_next(void);
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+/* Enable IRQ27 before starting the first intentional trigger. */
+int he36_adc_dma_irq_start(void);
+void he36_adc_dma_irq_enable(void);
+void he36_adc_dma_irq_disable(void);
+void DMA1_Channel1_IRQHandler(void);
+#endif
+#else
+static inline int he36_adc_trigger_next(void) { return 0; }
+#endif
+
+/* Persistent debugger-readable first-failure register snapshot. */
+const he36_adc_failure_record_t *he36_adc_failure_get(void);
+void he36_adc_failure_clear(void);
+void he36_adc_failure_set_context(uint32_t current_bank, uint32_t completed_banks);
+void he36_adc_failure_report(he36_adc_failure_reason_t reason);
 
 /*
  * Initialise the ADC clock, the analog pins, the regular conversion sequence
@@ -32,13 +62,14 @@
  *
  * Returns 0 on success, -1 on a rejected argument.
  */
-int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *buffer);
+int he36_adc_init(const uint8_t *channels, unsigned count, volatile uint16_t *buffer,
+                  uint8_t sample_code, uint16_t settle_us);
 
 /*
- * Start free-running conversion (continuous mode, circular DMA). Called once,
- * after the first sensor bank has been selected and settled; the converter then
- * runs for the lifetime of the image and the buffer always holds the most
- * recently completed pass. Returns 0 or -1.
+ * Start conversion acquisition. Continuous-DMA mode starts once and remains
+ * running. The opt-in timer-triggered mode arms its first regular sequence here
+ * and leaves each transaction armed until he36_adc_trigger_next() starts the
+ * timer after bank selection. Returns 0 or -1.
  */
 int he36_adc_start(void);
 
@@ -48,23 +79,38 @@ int he36_adc_start(void);
  * value with its own copy to detect "a fresh pass has landed".
  */
 uint32_t he36_adc_passes(void);
+#ifdef HE36_SCAN_DIAGNOSTICS
+/* DMA HT/TC flags consumed by the most recent he36_adc_passes() call. */
+uint32_t he36_adc_last_boundary_flags(void);
+#endif
+
+#if defined(HE36_FAST_SCAN) && defined(HE36_FOUNDATION_APP)
+#define HE36_ADC_SETTLED_SCAN 1
+#endif
+
 #ifdef HE36_FAST_SCAN
-#ifdef HE36_RGB_EFFECTS
-/* 20 ADC clocks per rank, PCLK2 = HCLK / 2, ADC = PCLK2 / 6,
- * SysTick = HCLK / 8. Allow one in-flight rank and a DMA timing margin. */
-#define HE36_ADC_RANK_TICKS 30u
 #define HE36_ADC_DMA_MARGIN_TICKS 12u
-static inline int he36_adc_pass_settled(uint32_t elapsed, uint32_t settle,
-                                        unsigned count, unsigned active_remaining)
+
+#if defined(HE36_ADC_SETTLED_SCAN) || defined(HE36_RGB_EFFECTS)
+/* elapsed and settle use the sensor driver's timebase. rank_ticks is computed
+ * at ADC initialization from the configured sample time and actual clocks. */
+static inline int he36_adc_pass_settled(
+    uint32_t elapsed,
+    uint32_t settle,
+    unsigned count,
+    unsigned active_remaining,
+    uint32_t rank_ticks)
 {
-    return elapsed >= settle + (2u * count - active_remaining + 1u) *
-        HE36_ADC_RANK_TICKS + HE36_ADC_DMA_MARGIN_TICKS;
+    return elapsed >= settle +
+        (2u * count - active_remaining + 1u) *
+        rank_ticks + HE36_ADC_DMA_MARGIN_TICKS;
 }
-int he36_adc_copy_settled_pass(uint16_t *destination, uint32_t selected_at, uint32_t settle);
+
+int he36_adc_copy_settled_pass(uint16_t *destination, uint32_t selected_at,
+                               uint32_t settle);
 #else
-/* Copy an inactive DMA half. Returns zero if a boundary crossed the copy. */
+/* Legacy fast-scan helpers, retained for non-settled builds. */
 int he36_adc_copy_last_pass(uint16_t *destination);
-/* Conservative age of the last DMA boundary at the fast ADC rank time. */
 uint32_t he36_adc_pass_age_us(void);
 #endif
 #endif

@@ -27,6 +27,18 @@
 #include "device/dcd.h"
 #include "tusb.h"
 
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+#include "he36_usb_perf.h"
+#include "usb_descriptors.h"
+#include "portable/wch/ch32_usbhs_reg.h"
+
+volatile uint32_t he36_usb_perf_in_sequence;
+volatile uint32_t he36_usb_perf_in_observed_at;
+static volatile uint32_t s_perf_irq_entries, s_perf_irq_flag_passes;
+static uint32_t s_perf_poll_calls, s_perf_poll_flag_passes;
+static uint32_t s_perf_poll_at, s_perf_poll_gap_max, s_perf_mask_max;
+#endif
+
 _Static_assert(TUD_OPT_RHPORT == HE36_USB_RHPORT,
                "TinyUSB root port must match the WCH USBHS event routing");
 
@@ -133,6 +145,9 @@ int he36_usbhs_clock_enable(void)
 
 void he36_usbhs_soft_reset(void)
 {
+#ifdef HE36_USB_REMOTE_WAKEUP
+    he36_usbhs_wake_reset();
+#endif
     USBHSD->CONTROL = HE36_USBHS_CONTROL_ALL_CLR | HE36_USBHS_CONTROL_FORCE_RST;
     he36_delay_us(10);
     USBHSD->CONTROL = 0;
@@ -163,6 +178,9 @@ void he36_usbhs_pullup(int on)
     if (on) {
         USBHSD->CONTROL = (uint8_t)(USBHSD->CONTROL | HE36_USBHS_CONTROL_PU_EN);
     } else {
+#ifdef HE36_USB_REMOTE_WAKEUP
+        he36_usbhs_wake_reset();
+#endif
         USBHSD->CONTROL = (uint8_t)(USBHSD->CONTROL & ~HE36_USBHS_CONTROL_PU_EN);
     }
 }
@@ -198,9 +216,21 @@ static volatile uint32_t s_transfer_count;
  * back, so this may be called as often as the main loop likes; it never sees
  * the same flag twice.
  */
+#ifdef HE36_USB_REMOTE_WAKEUP
+static void wake_housekeeping(void);
+#endif
+
 static void usbhs_service(void)
 {
     uint8_t const fg = USBHSD->INT_FG;
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+    const uint8_t token_mask = MASK_UIS_TOKEN | MASK_UIS_ENDP;
+    const uint8_t keyboard_in = USBHS_TOKEN_PID_IN | (EP_IN_ADDR_KEYBOARD & MASK_UIS_ENDP);
+    if ((fg & HE36_USBHS_FLAG_TRANSFER) && (USBHSD->INT_ST & token_mask) == keyboard_in) {
+        he36_usb_perf_in_observed_at = he36_usb_perf_tick();
+        ++he36_usb_perf_in_sequence;
+    }
+#endif
 
     s_irq_count++;
     if ((fg & HE36_USBHS_FLAG_BUS_RST) != 0u) {
@@ -215,9 +245,14 @@ static void usbhs_service(void)
     dcd_int_handler(HE36_USB_RHPORT);
 }
 
-/* IRQn 85 (USBHS) lands here; the DCD ignores the rhport argument. */
+/* IRQ85 uses the interrupt ABI from he36_usb_hs.h. Foreground calls the service directly. */
 void USBHS_IRQHandler(void)
 {
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+    ++s_perf_irq_entries;
+    if (USBHSD->INT_FG & HE36_USBHS_FLAG_SERVICE_MASK)
+        ++s_perf_irq_flag_passes;
+#endif
     usbhs_service();
 }
 
@@ -234,16 +269,64 @@ void USBHS_IRQHandler(void)
  */
 void he36_usbhs_poll(void)
 {
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+    const uint32_t now = he36_usb_perf_tick();
+    const uint32_t gap = now - s_perf_poll_at;
+    if (s_perf_poll_calls++ && gap > s_perf_poll_gap_max)
+        s_perf_poll_gap_max = gap;
+    s_perf_poll_at = now;
+#endif
+#ifdef HE36_USB_REMOTE_WAKEUP
+    wake_housekeeping();
+#endif
     if ((USBHSD->INT_FG & HE36_USBHS_FLAG_SERVICE_MASK) == 0u) {
         return;
     }
 
     /* Keep the (possible) interrupt path from entering the DCD at the same
      * time; the PFIC has no priority-based exclusion here. */
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+    const uint32_t mask_started = he36_usb_perf_tick();
+#endif
     he36_irq_disable(HE36_IRQ_USBHS);
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+    if (USBHSD->INT_FG & HE36_USBHS_FLAG_SERVICE_MASK)
+        ++s_perf_poll_flag_passes;
+#endif
     usbhs_service();
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+    const uint32_t mask_ticks = he36_usb_perf_tick() - mask_started;
+#endif
     he36_irq_enable(HE36_IRQ_USBHS);
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+    if (mask_ticks > s_perf_mask_max)
+        s_perf_mask_max = mask_ticks;
+#endif
 }
+
+#ifdef HE36_USB_PERF_DIAGNOSTICS
+void he36_usbhs_perf_status(uint32_t words[14])
+{
+    const unsigned slot = HE36_IRQ_USBHS / 32u;
+    const unsigned bit = HE36_IRQ_USBHS % 32u;
+    words[0] = he36_tick_hz();
+    words[1] = s_perf_irq_entries;
+    words[2] = s_perf_poll_calls;
+    words[3] = s_perf_irq_flag_passes;
+    words[4] = s_perf_poll_flag_passes;
+    words[5] = he36_usb_perf_in_sequence;
+    words[6] = s_perf_poll_gap_max;
+    words[7] = s_perf_mask_max;
+    words[8] = USBHSD->SPEED_TYPE & USBHS_SPEED_TYPE_MASK;
+    words[9] = HE36_PFIC->IPRIOR[HE36_IRQ_USBHS];
+    words[10] = ((HE36_PFIC->ISR[slot] >> bit) & 1u) |
+                (((HE36_PFIC->IPR[slot] >> bit) & 1u) << 1u) |
+                (((HE36_PFIC->IACTR[slot] >> bit) & 1u) << 2u);
+    words[11] = HE36_RCC->CTLR;
+    words[12] = HE36_RCC->CFGR2;
+    words[13] = USBHSD->FRAME_NO;
+}
+#endif
 
 void he36_usbhs_snapshot(uint32_t out[8])
 {
@@ -258,3 +341,146 @@ void he36_usbhs_snapshot(uint32_t out[8])
     out[6] = (uint32_t)USBHSD->UEP0_DMA;
     out[7] = (uint32_t)USBHSD->DEV_AD | ((uint32_t)USBHSD->RX_LEN << 16);
 }
+#ifdef HE36_USB_REMOTE_WAKEUP
+enum {
+    WAKE_CONTROL = 1u << 3,    /* WCH CompositeKM: USBHS_UH_REMOTE_WKUP */
+    WAKE_BUS_SUSPENDED = 1u << 2, /* MIS_ST */
+    WAKE_BUS_RESET = 1u << 3, /* MIS_ST */
+    WAKE_HOST_SIGNAL = 1u << 2, /* SUSPEND, read-only wake state */
+    WAKE_TIM_UPDATE = 1u,
+};
+static volatile bool s_wake_active, s_suspend_check;
+static volatile uint32_t s_wake_completed, s_resume_irqs, s_suspend_irq_at;
+
+static uint32_t wake_irq_save(void)
+{
+    const uint32_t mask = 0x88u; /* QingKe V4F interrupt enables. */
+    uint32_t irq;
+    __asm__ volatile("csrrc %0,0x800,%1" : "=r"(irq) : "r"(mask) : "memory");
+    return irq;
+}
+
+static void wake_irq_restore(uint32_t irq)
+{
+    __asm__ volatile("csrs 0x800,%0" :: "r"(irq & 0x88u) : "memory");
+}
+
+bool he36_usbhs_wake_active(void) { return s_wake_active; }
+uint32_t he36_usbhs_wake_completed(void) { return s_wake_completed; }
+void he36_usbhs_note_suspend_irq(void)
+{
+    s_suspend_irq_at = HE36_SYSTICK->CNT_L;
+    s_suspend_check = true;
+}
+
+bool he36_usbhs_confirm_resume(void)
+{
+    const uint32_t irq = wake_irq_save();
+    const bool valid = tud_inited() && tud_mounted() && tud_suspended() &&
+                       !(USBHSD->MIS_ST & WAKE_BUS_RESET) &&
+                       !(USBHSD->INT_FG & HE36_USBHS_FLAG_BUS_RST);
+    if (valid)
+        dcd_event_bus_signal(HE36_USB_RHPORT, DCD_EVENT_RESUME, false);
+    wake_irq_restore(irq);
+    return valid;
+}
+uint32_t he36_usbhs_resume_irqs(void) { return s_resume_irqs; }
+
+static void wake_stop(void)
+{
+    USBHSD->HOST_CTRL &= (uint8_t)~WAKE_CONTROL;
+    HE36_TIM6->CTLR1 = 0u;
+    HE36_TIM6->DMAINTENR = 0u;
+    HE36_TIM6->INTFR = 0u;
+    s_wake_active = false;
+}
+
+static void wake_complete(void)
+{
+    wake_stop();
+    ++s_wake_completed;
+}
+
+__attribute__((interrupt("machine")))
+void TIM6_IRQHandler(void);
+
+void TIM6_IRQHandler(void)
+{
+    if (s_wake_active && (HE36_TIM6->INTFR & WAKE_TIM_UPDATE))
+        wake_complete();
+}
+
+static void wake_housekeeping(void)
+{
+    /* Backup for a missed IRQ. The one-shot timer owns the normal deadline. */
+    if (s_wake_active && (HE36_TIM6->INTFR & WAKE_TIM_UPDATE)) {
+        const uint32_t irq = wake_irq_save();
+        if (s_wake_active)
+            wake_complete();
+        wake_irq_restore(irq);
+    }
+    if (!s_suspend_check)
+        return;
+
+    const uint32_t settle_ticks = he36_tick_hz() / 100000u;
+    const uint32_t irq = wake_irq_save();
+    /* Match WCH's 10 us status settle without waiting inside the ISR. */
+    if (s_suspend_check && HE36_SYSTICK->CNT_L - s_suspend_irq_at >= settle_ticks &&
+        !(USBHSD->INT_FG & HE36_USBHS_FLAG_BUS_RST)) {
+        s_suspend_check = false;
+        if (!(USBHSD->MIS_ST & WAKE_BUS_SUSPENDED)) {
+            ++s_resume_irqs;
+        } else if (tud_inited() && !tud_suspended()) {
+            dcd_event_bus_signal(HE36_USB_RHPORT, DCD_EVENT_SUSPEND, false);
+        }
+    }
+    wake_irq_restore(irq);
+}
+
+void he36_usbhs_wake_cancel(void)
+{
+    /* Reset can arrive through either the USB IRQ or foreground polling. */
+    he36_irq_disable(HE36_IRQ_TIM6);
+    if (s_wake_active)
+        wake_stop();
+    HE36_PFIC->IPRR[HE36_IRQ_TIM6 >> 5] = 1u << (HE36_IRQ_TIM6 & 31u);
+}
+
+void he36_usbhs_wake_reset(void)
+{
+    s_suspend_check = false;
+    he36_usbhs_wake_cancel();
+}
+
+void he36_usbhs_wake_start(void)
+{
+    /* Arm a 1 MHz TIM6 one shot. Match the ADC timer's APB1 clock rule. */
+    const unsigned ppre = (HE36_RCC->CFGR0 >> 8u) & 7u;
+    const uint32_t timer_hz = ppre < 4u ? SystemCoreClock : SystemCoreClock >> (ppre - 4u);
+    if (s_wake_active || timer_hz < 1000000u)
+        return;
+    HE36_RCC->APB1PCENR |= HE36_RCC_APB1_TIM6EN;
+    HE36_TIM6->CTLR1 = 0u;
+    HE36_TIM6->DMAINTENR = 0u;
+    HE36_TIM6->PSC = (uint16_t)(timer_hz / 1000000u - 1u);
+    HE36_TIM6->ATRLR = 4999u;
+    HE36_TIM6->SWEVGR = HE36_TIM_UG;
+    HE36_TIM6->INTFR = 0u;
+    HE36_PFIC->IPRR[HE36_IRQ_TIM6 >> 5] = 1u << (HE36_IRQ_TIM6 & 31u);
+
+    /* Brief QingKe IRQ exclusion only around the final bus check and arm.
+     * In particular a bus reset cannot cancel between assertion and CEN. */
+    const uint32_t irq = wake_irq_save();
+    if ((USBHSD->MIS_ST & (WAKE_BUS_SUSPENDED | WAKE_BUS_RESET)) == WAKE_BUS_SUSPENDED &&
+        (USBHSD->SUSPEND & WAKE_HOST_SIGNAL) == 0u &&
+        (USBHSD->INT_FG & HE36_USBHS_FLAG_BUS_RST) == 0u &&
+        (USBHSD->CONTROL & HE36_USBHS_CONTROL_PU_EN) != 0u) {
+        s_wake_active = true;
+        HE36_TIM6->DMAINTENR = WAKE_TIM_UPDATE;
+        he36_irq_enable(HE36_IRQ_TIM6);
+        USBHSD->HOST_CTRL |= WAKE_CONTROL;
+        HE36_TIM6->CTLR1 = HE36_TIM_OPM | HE36_TIM_CEN;
+    }
+    wake_irq_restore(irq);
+}
+#endif

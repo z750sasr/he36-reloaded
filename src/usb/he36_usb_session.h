@@ -64,4 +64,13 @@ void he36_usb_session_poll(void);
 
 void he36_usb_session_stats(he36_usb_session_stats_t *out);
 
+#ifdef HE36_USB_REMOTE_WAKEUP
+#include <stdbool.h>
+bool he36_usb_wake_tracking(void);
+void he36_usb_wake_sample(unsigned key, bool press_edge, uint8_t distance);
+void he36_usb_wake_input_invalidated(void);
+bool he36_usb_flash_deferred(void);
+void he36_usb_power_status(uint8_t page, uint32_t words[14]);
+#endif
+
 #endif /* HE36_USB_SESSION_H */

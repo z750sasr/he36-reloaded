@@ -25,6 +25,7 @@ static inline uint8_t he36_polling_descriptor_interval(uint8_t interval, bool hi
     return high_speed ? interval : 1u << (he36_polling_effective(interval, false) - 4u);
 }
 
+uint8_t he36_usb_boot_interval(void);
 void he36_usb_polling_init(void);
 uint8_t he36_usb_polling_interval(bool high_speed);
 void he36_usb_polling_command(const uint8_t request[64], uint8_t response[64]);

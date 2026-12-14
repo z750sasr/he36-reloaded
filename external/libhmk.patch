@@ -1,3 +1,67 @@
+diff --git a/include/advanced_keys.h b/include/advanced_keys.h
+index ba5eb8c..26488e8 100644
+--- a/include/advanced_keys.h
++++ b/include/advanced_keys.h
+@@ -34,8 +34,6 @@ typedef struct {
+ //--------------------------------------------------------------------+
+ 
+ typedef struct {
+-  // Whether each key binding is registered
+-  bool is_pressed[NUM_DYNAMIC_KEYSTROKE_MAX_BINDINGS];
+   // Whether the key is bottomed out
+   bool is_bottomed_out;
+ } ak_state_dynamic_keystroke_t;
+@@ -85,9 +83,8 @@ typedef struct {
+ //--------------------------------------------------------------------+
+ 
+ #if !defined(MAX_MACRO_ACTIVE_KEYCODES)
+-// Max number of active keycodes each macro can track. This is only used for
+-// stopping the macro by releasing all active keycodes. The behavior is
+-// undefined if there are more active keycodes than this value.
++// Maximum simultaneous persistent output slots per macro.
++// A press with no free slot is ignored so it cannot leave a stuck output.
+ #define MAX_MACRO_ACTIVE_KEYCODES 16
+ #endif
+ 
+@@ -98,8 +95,8 @@ typedef struct {
+   uint16_t deferred_tap_ticks;
+   // Current macro node
+   macro_node_id_t current_node;
+-  // Number of active keycodes
+-  uint16_t num_active_keycodes;
++  // Tap ownership is independent of the macro's persistent presses.
++  uint8_t tap_keycode;
+   // Active keycodes
+   uint8_t active_keycodes[MAX_MACRO_ACTIVE_KEYCODES];
+ } ak_state_macro_t;
+diff --git a/include/deferred_actions.h b/include/deferred_actions.h
+index e7c3c85..d9219b5 100644
+--- a/include/deferred_actions.h
++++ b/include/deferred_actions.h
+@@ -41,6 +41,8 @@ typedef enum {
+ // Deferred action. The action will be deferred to the next matrix scan. This is
+ // necessary to implement features like tapping keys and DKS.
+ typedef struct {
++  // Stable layout output slot this action may acquire or release
++  uint16_t owner;
+   // Action to perform
+   uint8_t type;
+   // Key index
+@@ -65,8 +67,7 @@ void deferred_action_init(void);
+ /**
+  * @brief Push a deferred action to the stack
+  *
+- * The action may not be pushed if the stack is locked or full. The stack is
+- * locked if it is being processed.
++ * The action may not be pushed if the queue is full.
+  *
+  * @param action Deferred action
+  *
+@@ -80,3 +81,4 @@ bool deferred_action_push(const deferred_action_t *action);
+  * @return None
+  */
+ void deferred_action_process(void);
++void deferred_action_cancel(uint16_t owner);
 diff --git a/include/eeconfig.h b/include/eeconfig.h
 index 47b443a..4027752 100644
 --- a/include/eeconfig.h
@@ -45,10 +109,57 @@ index 47b443a..4027752 100644
  //--------------------------------------------------------------------+
  // Default Keyboard Configuration
 diff --git a/include/hid.h b/include/hid.h
-index 636d0f6..9ef39bb 100644
+index 636d0f6..fe33497 100644
 --- a/include/hid.h
 +++ b/include/hid.h
-@@ -47,9 +47,9 @@ void hid_keycode_add(uint8_t keycode);
+@@ -28,8 +28,36 @@
+  */
+ void hid_init(void);
+ 
++/* Invalidate the last sent reports when a new host session begins. */
++void hid_reset_reports(void);
++
++#ifdef HE36_USB_RELIABLE_KEYBOARD
++/* Invalidate keyboard transport at an endpoint teardown, preserving ownership. */
++void hid_keyboard_transport_reset(void);
++#endif
++
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++/* Observe a logical keyboard transaction after its ownership changes settle. */
++void hid_keyboard_commit(void);
++void hid_keyboard_queue_barrier(void);
++#ifdef HE36_USB_REMOTE_WAKEUP
++void hid_keyboard_suspend_boundary(void);
++#endif
++void hid_keyboard_queue_enter_recovery(void);
++#endif
++
++#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 2
++bool hid_keyboard_host_leds(uint8_t *state);
++#endif
++#ifdef HE36_USB_STATUS_PAGES
++void hid_keyboard_status_page(uint8_t page, uint32_t words[14]);
++#endif
++#ifdef HE36_TRANSPORT_DIAGNOSTICS
++void hid_keyboard_diagnostics(uint32_t words[15]);
++#endif
++
+ /**
+- * @brief Add a keycode to the appropriate HID report
++ * @brief Acquire one usage after layout accepts a new owner
+  *
+  * @param keycode Keycode to add
+  *
+@@ -38,7 +66,7 @@ void hid_init(void);
+ void hid_keycode_add(uint8_t keycode);
+ 
+ /**
+- * @brief Remove a keycode from the appropriate HID report
++ * @brief Release one usage after layout verifies its owner
+  *
+  * @param keycode Keycode to remove
+  *
+@@ -47,10 +75,18 @@ void hid_keycode_add(uint8_t keycode);
  void hid_keycode_remove(uint8_t keycode);
  
  /**
@@ -60,6 +171,15 @@ index 636d0f6..9ef39bb 100644
   *
   * @return None
   */
+ void hid_send_reports(void);
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++/* Foreground only, after tud_task() returns. */
++void hid_keyboard_rearm_queued(void);
++#endif
++#ifdef HE36_USB_KEYBOARD_EARLY_DISPATCH
++/* Optional foreground checkpoint between analog and layout. */
++void hid_keyboard_dispatch_early(void);
++#endif
 diff --git a/include/keycodes.h b/include/keycodes.h
 index d2e3c07..9becd63 100644
 --- a/include/keycodes.h
@@ -86,19 +206,20 @@ index d2e3c07..9becd63 100644
  #define MOMENTARY_LAYER_RANGE SP_MO_MIN... SP_MO_MAX
  #define PROFILE_RANGE SP_PF_MIN... SP_PF_MAX
 diff --git a/include/layout.h b/include/layout.h
-index b5f34e7..fb1713d 100644
+index b5f34e7..1df27e8 100644
 --- a/include/layout.h
 +++ b/include/layout.h
-@@ -17,6 +17,8 @@
+@@ -16,6 +16,9 @@
+ #pragma once
  
  #include "common.h"
- 
-+bool layout_set_profile(uint8_t profile);
++#include "advanced_keys.h"
 +
++bool layout_set_profile(uint8_t profile);
+ 
  //--------------------------------------------------------------------+
  // Layout API
- //--------------------------------------------------------------------+
-@@ -44,6 +46,7 @@ void layout_load_advanced_keys(void);
+@@ -44,6 +47,7 @@ void layout_load_advanced_keys(void);
   * @return None
   */
  void layout_task(void);
@@ -106,11 +227,39 @@ index b5f34e7..fb1713d 100644
  
  /**
   * @brief Manually register a key press
+@@ -64,3 +68,27 @@ void layout_register(uint8_t key, uint8_t keycode);
+  * @return None
+  */
+ void layout_unregister(uint8_t key, uint8_t keycode);
++
++/* One slot per physical switch, followed by disjoint virtual output slots.
++ * The extra macro slot allows a tap while a macro owns another press. */
++#define LAYOUT_AK_OWNER_SLOTS \
++  M_MAX(MAX_MACRO_ACTIVE_KEYCODES + 1, NUM_DYNAMIC_KEYSTROKE_MAX_BINDINGS)
++#define LAYOUT_INPUT_OWNER_COUNT \
++  (NUM_KEYS + NUM_ADVANCED_KEYS * LAYOUT_AK_OWNER_SLOTS)
++_Static_assert(LAYOUT_INPUT_OWNER_COUNT <= UINT16_MAX, "input owner IDs must fit");
++
++static inline uint16_t layout_advanced_owner(uint8_t index, unsigned output) {
++  return NUM_KEYS + index * LAYOUT_AK_OWNER_SLOTS + output;
++}
++
++void layout_register_owned(uint16_t owner, uint8_t key, uint8_t keycode);
++void layout_unregister_owned(uint16_t owner, uint8_t keycode);
++void layout_release_advanced_inputs(void);
++void layout_release_inputs(void);
++void layout_input_fault(void);
++#ifdef HE36_USB_REMOTE_WAKEUP
++bool layout_key_waiting_for_rest(unsigned key);
++#endif
++#ifdef HE36_PER_KEY_CALIBRATION
++bool layout_calibration_key_owned(unsigned key);
++#endif
 diff --git a/include/matrix.h b/include/matrix.h
-index 1b1052a..8b643ca 100644
+index 1b1052a..cfa0e3d 100644
 --- a/include/matrix.h
 +++ b/include/matrix.h
-@@ -107,6 +107,14 @@ void matrix_recalibrate(bool reset_bottom_out_threshold);
+@@ -107,6 +107,16 @@ void matrix_recalibrate(bool reset_bottom_out_threshold);
   * @return None
   */
  void matrix_scan(void);
@@ -120,22 +269,397 @@ index 1b1052a..8b643ca 100644
 +
 +#ifdef HE36_FOUNDATION_APP
 +#define HE36_CALIBRATION_MANUAL 0x8000u
++#ifndef HE36_PER_KEY_CALIBRATION
 +void matrix_apply_calibration_threshold(uint8_t key);
++#endif
 +#endif
  
  /**
   * @brief Disable Rapid Trigger of a key
+diff --git a/include/xinput.h b/include/xinput.h
+index fb74323..86e195e 100644
+--- a/include/xinput.h
++++ b/include/xinput.h
+@@ -96,7 +96,9 @@ void xinput_init(void);
+  *
+  * @return None
+  */
+-void xinput_process(uint8_t key);
++void xinput_begin_scan(void);
++void xinput_process(uint8_t key, bool gamepad_layer);
++void xinput_clear_input(void);
+ 
+ /**
+  * @brief XInput task
+diff --git a/src/advanced_keys.c b/src/advanced_keys.c
+index 6bc56e8..6f243f8 100644
+--- a/src/advanced_keys.c
++++ b/src/advanced_keys.c
+@@ -20,6 +20,9 @@
+ #include "hardware/hardware.h"
+ #include "keycodes.h"
+ #include "layout.h"
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++#include "hid.h"
++#endif
+ #include "matrix.h"
+ 
+ static advanced_key_state_t ak_states[NUM_ADVANCED_KEYS];
+@@ -49,7 +52,8 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
+   case AK_EVENT_TYPE_RELEASE:
+     if (state->is_pressed[index]) {
+       // Also release the key if it is registered
+-      layout_unregister(keys[index], state->keycodes[index]);
++      layout_unregister_owned(layout_advanced_owner(event->ak_index, index),
++                              state->keycodes[index]);
+       state->is_pressed[index] = false;
+     }
+     state->keycodes[index] = KC_NO;
+@@ -100,10 +104,12 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
+   // Bind resolution.
+   for (uint32_t i = 0; i < 2; i++) {
+     if (is_pressed[i] & !state->is_pressed[i]) {
+-      layout_register(keys[i], state->keycodes[i]);
++      layout_register_owned(layout_advanced_owner(event->ak_index, i), keys[i],
++                            state->keycodes[i]);
+       state->is_pressed[i] = true;
+     } else if (!is_pressed[i] & state->is_pressed[i]) {
+-      layout_unregister(keys[i], state->keycodes[i]);
++      layout_unregister_owned(layout_advanced_owner(event->ak_index, i),
++                              state->keycodes[i]);
+       state->is_pressed[i] = false;
+     }
+   }
+@@ -111,8 +117,6 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
+ 
+ static void advanced_key_dynamic_keystroke_reset_state(
+     ak_state_dynamic_keystroke_t *state) {
+-  for (uint32_t i = 0; i < NUM_DYNAMIC_KEYSTROKE_MAX_BINDINGS; i++)
+-    state->is_pressed[i] = false;
+   state->is_bottomed_out = false;
+ }
+ 
+@@ -128,7 +132,7 @@ static void advanced_key_dynamic_keystroke(const advanced_key_event_t *event) {
+       (key_matrix[event->key].distance >= dks->bottom_out_point);
+   uint8_t event_type = event->type;
+ 
+-  if (is_bottomed_out & !state->is_bottomed_out)
++  if (event_type != AK_EVENT_TYPE_RELEASE && is_bottomed_out && !state->is_bottomed_out)
+     event_type = AK_EVENT_TYPE_BOTTOM_OUT;
+   else if ((event_type != AK_EVENT_TYPE_RELEASE) & !is_bottomed_out &
+            state->is_bottomed_out)
+@@ -152,28 +156,27 @@ static void advanced_key_dynamic_keystroke(const advanced_key_event_t *event) {
+     if (keycode == KC_NO || action == DKS_ACTION_HOLD)
+       continue;
+ 
+-    if (state->is_pressed[i]) {
+-      // All actions except for `DKS_ACTION_HOLD` require the key to be
+-      // unregistered first if it was registered.
+-      layout_unregister(event->key, keycode);
+-      state->is_pressed[i] = false;
+-    }
++    const uint16_t owner = layout_advanced_owner(event->ak_index, i);
++    deferred_action_cancel(owner);
++    layout_unregister_owned(owner, keycode);
+ 
+     if ((action == DKS_ACTION_PRESS) | (action == DKS_ACTION_TAP)) {
+       // The report may have been modified in the previous step so we defer
+       // the actual DKS action to the next matrix scan.
+       deferred_action = (deferred_action_t){
++          .owner = owner,
+           .type = action == DKS_ACTION_PRESS ? DEFERRED_ACTION_TYPE_PRESS
+                                              : DEFERRED_ACTION_TYPE_TAP,
+           .key = event->key,
+           .keycode = keycode,
+       };
+-      state->is_pressed[i] = (deferred_action_push(&deferred_action) &
+-                              (action == DKS_ACTION_PRESS));
++      (void)deferred_action_push(&deferred_action);
+     }
+   }
+ }
+ 
++enum { TAP_HOLD_TAP_OWNER, TAP_HOLD_HOLD_OWNER };
++
+ static void advanced_key_tap_hold_reset_state(ak_state_tap_hold_t *state) {
+   state->since = 0;
+   state->stage = TAP_HOLD_STAGE_NONE;
+@@ -194,7 +197,11 @@ static void advanced_key_tap_hold(const advanced_key_event_t *event) {
+ 
+   case AK_EVENT_TYPE_RELEASE:
+     if (state->stage == TAP_HOLD_STAGE_TAP) {
++      const uint16_t owner = layout_advanced_owner(event->ak_index, TAP_HOLD_TAP_OWNER);
++      deferred_action_cancel(owner);
++      layout_unregister_owned(owner, tap_hold->tap_keycode);
+       deferred_action = (deferred_action_t){
++          .owner = owner,
+           .type = DEFERRED_ACTION_TYPE_RELEASE,
+           .key = event->key,
+           .keycode = tap_hold->tap_keycode,
+@@ -202,9 +209,10 @@ static void advanced_key_tap_hold(const advanced_key_event_t *event) {
+       if (deferred_action_push(&deferred_action))
+         // We only perform the tap action if the release action was
+         // successfully.
+-        layout_register(event->key, tap_hold->tap_keycode);
++        layout_register_owned(owner, event->key, tap_hold->tap_keycode);
+     } else if (state->stage == TAP_HOLD_STAGE_HOLD)
+-      layout_unregister(event->key, tap_hold->hold_keycode);
++      layout_unregister_owned(layout_advanced_owner(event->ak_index, TAP_HOLD_HOLD_OWNER),
++                              tap_hold->hold_keycode);
+     state->stage = TAP_HOLD_STAGE_NONE;
+     break;
+ 
+@@ -226,7 +234,8 @@ static void advanced_key_toggle(const advanced_key_event_t *event) {
+ 
+   switch (event->type) {
+   case AK_EVENT_TYPE_PRESS:
+-    layout_register(event->key, toggle->keycode);
++    layout_register_owned(layout_advanced_owner(event->ak_index, 0), event->key,
++                          toggle->keycode);
+     state->is_toggled = !state->is_toggled;
+     if (state->is_toggled) {
+       state->since = timer_read();
+@@ -238,7 +247,7 @@ static void advanced_key_toggle(const advanced_key_event_t *event) {
+ 
+   case AK_EVENT_TYPE_RELEASE:
+     if (!state->is_toggled)
+-      layout_unregister(event->key, toggle->keycode);
++      layout_unregister_owned(layout_advanced_owner(event->ak_index, 0), toggle->keycode);
+     state->stage = TOGGLE_STAGE_NONE;
+     break;
+ 
+@@ -251,46 +260,57 @@ static void advanced_key_macro_reset_state(ak_state_macro_t *state) {
+   state->since = 0;
+   state->deferred_tap_ticks = 0;
+   state->current_node = MACRO_NODE_NONE;
+-  state->num_active_keycodes = 0;
++  state->tap_keycode = KC_NO;
++  memset(state->active_keycodes, KC_NO, sizeof(state->active_keycodes));
++}
++
++static void advanced_key_macro_release_tap(ak_state_macro_t *state, uint8_t index) {
++  layout_unregister_owned(layout_advanced_owner(index, MAX_MACRO_ACTIVE_KEYCODES),
++                          state->tap_keycode);
++  state->tap_keycode = KC_NO;
+ }
+ 
+-static void advanced_key_macro_add_active_keycode(ak_state_macro_t *state,
+-                                                  uint8_t keycode) {
+-  if (keycode == KC_NO ||
+-      state->num_active_keycodes >= MAX_MACRO_ACTIVE_KEYCODES)
++static void advanced_key_macro_stop(ak_state_macro_t *state, uint8_t index) {
++  advanced_key_macro_release_tap(state, index);
++  for (unsigned i = 0; i < MAX_MACRO_ACTIVE_KEYCODES; ++i)
++    layout_unregister_owned(layout_advanced_owner(index, i), state->active_keycodes[i]);
++  advanced_key_macro_reset_state(state);
++}
++
++static void advanced_key_macro_press(ak_state_macro_t *state, uint8_t index,
++                                     uint8_t key, uint8_t keycode) {
++  if (keycode == KC_NO)
+     return;
+ 
+-  for (uint32_t i = 0; i < state->num_active_keycodes; i++) {
++  unsigned free = MAX_MACRO_ACTIVE_KEYCODES;
++  for (unsigned i = 0; i < MAX_MACRO_ACTIVE_KEYCODES; ++i) {
+     if (state->active_keycodes[i] == keycode)
+-      // Keycode is already active
+       return;
++    if (free == MAX_MACRO_ACTIVE_KEYCODES && state->active_keycodes[i] == KC_NO)
++      free = i;
++  }
++  if (free < MAX_MACRO_ACTIVE_KEYCODES) {
++    state->active_keycodes[free] = keycode;
++    layout_register_owned(layout_advanced_owner(index, free), key, keycode);
+   }
+-
+-  state->active_keycodes[state->num_active_keycodes] = keycode;
+-  state->num_active_keycodes++;
+ }
+ 
+-static void advanced_key_macro_remove_active_keycode(ak_state_macro_t *state,
+-                                                     uint8_t keycode) {
+-  for (uint32_t i = 0; i < state->num_active_keycodes; i++) {
++static void advanced_key_macro_release(ak_state_macro_t *state, uint8_t index,
++                                       uint8_t keycode) {
++  if (keycode == KC_NO)
++    return;
++
++  for (unsigned i = 0; i < MAX_MACRO_ACTIVE_KEYCODES; ++i) {
+     if (state->active_keycodes[i] == keycode) {
+-      memmove(state->active_keycodes + i, state->active_keycodes + i + 1,
+-              sizeof(uint8_t) * (state->num_active_keycodes - i - 1));
+-      state->num_active_keycodes--;
+-      break;
++      layout_unregister_owned(layout_advanced_owner(index, i), keycode);
++      state->active_keycodes[i] = KC_NO;
++      return;
+     }
+   }
+ }
+ 
+-static void advanced_key_macro_stop(ak_state_macro_t *state, uint8_t key) {
+-  for (uint32_t i = 0; i < state->num_active_keycodes; i++)
+-    layout_unregister(key, state->active_keycodes[i]);
+-
+-  advanced_key_macro_reset_state(state);
+-}
+-
+-static void advanced_key_macro_run_step(ak_state_macro_t *state, uint8_t key,
+-                                        macro_node_id_t node_id) {
++static void advanced_key_macro_run_step(ak_state_macro_t *state, uint8_t index,
++                                        uint8_t key, macro_node_id_t node_id) {
+   if (node_id == MACRO_NODE_NONE || node_id >= NUM_MACRO_NODES) {
+     state->current_node = MACRO_NODE_NONE;
+     return;
+@@ -302,19 +322,18 @@ static void advanced_key_macro_run_step(ak_state_macro_t *state, uint8_t key,
+ 
+   switch (node->action) {
+   case MACRO_ACTION_PRESS:
+-    layout_register(key, node->keycode);
+-    advanced_key_macro_add_active_keycode(state, node->keycode);
++    advanced_key_macro_press(state, index, key, node->keycode);
+     break;
+ 
+   case MACRO_ACTION_TAP:
+-    layout_register(key, node->keycode);
+-    advanced_key_macro_add_active_keycode(state, node->keycode);
+-    state->deferred_tap_ticks = CURRENT_PROFILE.tick_rate;
++    state->tap_keycode = node->keycode;
++    layout_register_owned(layout_advanced_owner(index, MAX_MACRO_ACTIVE_KEYCODES),
++                          key, node->keycode);
++    state->deferred_tap_ticks = M_MAX(CURRENT_PROFILE.tick_rate, 1u);
+     break;
+ 
+   case MACRO_ACTION_RELEASE:
+-    layout_unregister(key, node->keycode);
+-    advanced_key_macro_remove_active_keycode(state, node->keycode);
++    advanced_key_macro_release(state, index, node->keycode);
+     break;
+ 
+   default:
+@@ -328,12 +347,12 @@ static void advanced_key_macro(const advanced_key_event_t *event) {
+ 
+   switch (event->type) {
+   case AK_EVENT_TYPE_PRESS:
+-    advanced_key_macro_stop(state, event->key);
+-    advanced_key_macro_run_step(state, event->key, macro->head);
++    advanced_key_macro_stop(state, event->ak_index);
++    advanced_key_macro_run_step(state, event->ak_index, event->key, macro->head);
+     break;
+ 
+   case AK_EVENT_TYPE_RELEASE:
+-    advanced_key_macro_stop(state, event->key);
++    advanced_key_macro_stop(state, event->ak_index);
+     break;
+ 
+   default:
+@@ -376,32 +395,7 @@ static void advanced_key_reset_states(void) {
+ void advanced_key_init(void) { advanced_key_reset_states(); }
+ 
+ void advanced_key_clear(void) {
+-  // Release any keys that are currently pressed
+-  for (uint32_t i = 0; i < NUM_ADVANCED_KEYS; i++) {
+-    const advanced_key_t *ak = &CURRENT_PROFILE.advanced_keys[i];
+-    advanced_key_state_t *state = &ak_states[i];
+-
+-    switch (ak->type) {
+-    case AK_TYPE_TAP_HOLD:
+-      if (state->tap_hold.stage == TAP_HOLD_STAGE_HOLD)
+-        layout_unregister(ak->key, ak->tap_hold.hold_keycode);
+-      break;
+-
+-    case AK_TYPE_TOGGLE:
+-      if (state->toggle.stage != TOGGLE_STAGE_NONE || state->toggle.is_toggled)
+-        layout_unregister(ak->key, ak->toggle.keycode);
+-      break;
+-
+-    case AK_TYPE_MACRO:
+-      advanced_key_macro_stop(&state->macro, ak->key);
+-      break;
+-
+-    default:
+-      break;
+-    }
+-  }
+-
+-  // Clear the advanced key states
++  layout_release_advanced_inputs();
+   advanced_key_reset_states();
+ }
+ 
+@@ -448,7 +442,8 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
+           ((has_non_tap_hold_press & ak->tap_hold.hold_on_other_key_press) ||
+            // Otherwise, the key must be held for the tapping term.
+            timer_elapsed(state->tap_hold.since) >= ak->tap_hold.tapping_term)) {
+-        layout_register(ak->key, ak->tap_hold.hold_keycode);
++        layout_register_owned(layout_advanced_owner(i, TAP_HOLD_HOLD_OWNER), ak->key,
++                              ak->tap_hold.hold_keycode);
+         state->tap_hold.stage = TAP_HOLD_STAGE_HOLD;
+       }
+       break;
+@@ -480,14 +475,16 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
+           if (state->macro.deferred_tap_ticks > 0) {
+             state->macro.deferred_tap_ticks--;
+             if (state->macro.deferred_tap_ticks == 0) {
+-              layout_unregister(ak->key, current_node->keycode);
+-              advanced_key_macro_remove_active_keycode(&state->macro,
+-                                                       current_node->keycode);
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++              /* A one-tick macro may acquire and release within this pass. */
++              hid_keyboard_commit();
++#endif
++              advanced_key_macro_release_tap(&state->macro, i);
+             }
+           } else if (state->macro.deferred_tap_ticks == 0 && delay_elapsed) {
+             // Unlike other actions, we wait for both the delay and the
+             // deferred tap ticks to elapse before running the next step.
+-            advanced_key_macro_run_step(&state->macro, ak->key,
++            advanced_key_macro_run_step(&state->macro, i, ak->key,
+                                         current_node->next);
+           }
+           break;
+@@ -495,7 +492,7 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
+         case MACRO_ACTION_PRESS:
+         case MACRO_ACTION_RELEASE:
+           if (delay_elapsed)
+-            advanced_key_macro_run_step(&state->macro, ak->key,
++            advanced_key_macro_run_step(&state->macro, i, ak->key,
+                                         current_node->next);
+           break;
+ 
 diff --git a/src/commands.c b/src/commands.c
-index f4d5e59..16f8b9e 100644
+index f4d5e59..2539849 100644
 --- a/src/commands.c
 +++ b/src/commands.c
-@@ -20,7 +20,20 @@
+@@ -14,13 +14,41 @@
+  */
+ 
+ #include "commands.h"
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++#include "he36_usb_perf.h"
++#endif
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++#include "hid.h"
++#ifdef HE36_USB_REMOTE_WAKEUP
++#include "he36_usb_session.h"
++#endif
++#endif
+ 
+ #include "advanced_keys.h"
+ #include "hardware/hardware.h"
  #include "layout.h"
++#ifdef HE36_PER_KEY_CALIBRATION
++#include "he36_calibration.h"
++#endif
  #include "matrix.h"
  #include "metadata.h"
 +#ifdef HE36_LIBHMK
 +#include "he36_led_config.h"
 +#include "he36_usb_polling.h"
++#ifdef HE36_FOUNDATION_APP
++#include "he36_analog.h"
++#endif
 +#endif
 +#ifdef HE36_PERSISTENT_SETTINGS
 +#include "he36_settings.h"
@@ -150,7 +674,7 @@ index f4d5e59..16f8b9e 100644
  
  // Helper macro to verify command parameters
  #define COMMAND_VERIFY(cond)                                                   \
-@@ -38,6 +51,11 @@ static uint8_t in_buf[RAW_HID_EP_SIZE];
+@@ -38,6 +66,11 @@ static uint8_t in_buf[RAW_HID_EP_SIZE];
  static uint8_t out_buf[RAW_HID_EP_SIZE];
  
  command_staged_buffer_t staged_buffer;
@@ -162,9 +686,12 @@ index f4d5e59..16f8b9e 100644
  
  static void command_reset_staged_buffer(void) {
    staged_buffer.staged_id = COMMAND_STAGED_NONE;
-@@ -205,6 +223,11 @@ static void command_process(void) {
+@@ -203,13 +236,23 @@ static void command_process(void) {
+     break;
+   }
    case COMMAND_FACTORY_RESET: {
-     advanced_key_clear();
+-    advanced_key_clear();
++    layout_release_inputs();
      success = eeconfig_reset();
 +#ifdef HE36_RGB_EFFECTS
 +    if (success)
@@ -174,7 +701,17 @@ index f4d5e59..16f8b9e 100644
      layout_load_advanced_keys();
      break;
    }
-@@ -242,7 +265,17 @@ static void command_process(void) {
+   case COMMAND_RECALIBRATE: {
++    layout_release_inputs();
++#ifdef HE36_PER_KEY_CALIBRATION
++    success = he36_cal_start(NUM_KEYS);
++#else
+     matrix_recalibrate(true);
++#endif
+     break;
+   }
+   case COMMAND_ANALOG_INFO: {
+@@ -242,7 +285,17 @@ static void command_process(void) {
      break;
    }
    case COMMAND_SET_OPTIONS: {
@@ -192,9 +729,12 @@ index f4d5e59..16f8b9e 100644
      break;
    }
    case COMMAND_RESET_PROFILE: {
-@@ -253,6 +286,10 @@ static void command_process(void) {
+@@ -251,8 +304,12 @@ static void command_process(void) {
+     COMMAND_VERIFY(p->profile < NUM_PROFILES);
+ 
      if (p->profile == eeconfig->current_profile)
-       advanced_key_clear();
+-      advanced_key_clear();
++      layout_release_inputs();
      success = eeconfig_reset_profile(p->profile);
 +#ifdef HE36_RGB_EFFECTS
 +    if (success)
@@ -203,7 +743,22 @@ index f4d5e59..16f8b9e 100644
      if (p->profile == eeconfig->current_profile)
        layout_load_advanced_keys();
      break;
-@@ -303,6 +340,13 @@ static void command_process(void) {
+@@ -264,7 +321,7 @@ static void command_process(void) {
+     COMMAND_VERIFY(p->src_profile < NUM_PROFILES);
+ 
+     if (p->profile == eeconfig->current_profile)
+-      advanced_key_clear();
++      layout_release_inputs();
+     success = EECONFIG_WRITE(profiles[p->profile],
+                              &eeconfig->profiles[p->src_profile]);
+     if (p->profile == eeconfig->current_profile)
+@@ -300,9 +357,19 @@ static void command_process(void) {
+     break;
+   }
+   case COMMAND_SAVE_CALIBRATION_THRESHOLD: {
++#ifdef HE36_PER_KEY_CALIBRATION
++    success = he36_cal_request_save();
++#else
      uint16_t bottom_out_threshold[NUM_KEYS];
  
      for (uint32_t i = 0; i < NUM_KEYS; i++) {
@@ -217,7 +772,15 @@ index f4d5e59..16f8b9e 100644
        if (key_matrix[i].adc_bottom_out_value < key_matrix[i].adc_rest_value)
          bottom_out_threshold[i] = 0;
        else
-@@ -469,6 +513,77 @@ static void command_process(void) {
+@@ -310,6 +377,7 @@ static void command_process(void) {
+             key_matrix[i].adc_bottom_out_value - key_matrix[i].adc_rest_value;
+     }
+     success = EECONFIG_WRITE(bottom_out_threshold, bottom_out_threshold);
++#endif
+     break;
+   }
+     //--------------------------------------------------------------------+
+@@ -469,6 +537,194 @@ static void command_process(void) {
                               &p->gamepad_options);
      break;
    }
@@ -234,6 +797,7 @@ index f4d5e59..16f8b9e 100644
 +  case HE36_COMMAND_INPUT_SUPPRESSION:
 +    he36_input_suppression_command(in_buf, out_buf);
 +    return;
++#endif
 +  case HE36_COMMAND_SET_ACTIVE_PROFILE: {
 +    bool selected = in_buf[1] == eeconfig->current_profile || layout_set_profile(in_buf[1]);
 +    memset(out_buf, 0, sizeof(out_buf));
@@ -242,7 +806,14 @@ index f4d5e59..16f8b9e 100644
 +    out_buf[2] = eeconfig->current_profile;
 +    return;
 +  }
++#ifdef HE36_RGB_EFFECTS
 +  case HE36_COMMAND_RGB_EFFECT:
++#endif
++#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
++  case HE36_COMMAND_RGB_BRIGHTNESS:
++#endif
++#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
++  case HE36_COMMAND_LIGHTING_POLICY:
 +#endif
 +  case HE36_COMMAND_GET_LED_KEYS:
 +  case HE36_COMMAND_SET_LED_KEYS:
@@ -254,9 +825,102 @@ index f4d5e59..16f8b9e 100644
 +      return;
 +    break;
 +  }
++#ifdef HE36_TRANSPORT_DIAGNOSTICS
++  case HE36_COMMAND_TRANSPORT_DIAGNOSTICS: {
++    /* Both producers run in foreground. The existing ADC command retains
++     * its separate coherent ISR snapshot. Bytes 4?63 are little-endian u32s. */
++    uint32_t words[15] = {0};
++    const uint8_t page = in_buf[2];
++    out_buf[0] = HE36_COMMAND_TRANSPORT_DIAGNOSTICS;
++    out_buf[1] = 1u;
++    out_buf[2] = page;
++#ifdef HE36_RGB_TRANSPORT_RECOVERY
++    const uint8_t last_page = 4u;
++#else
++    const uint8_t last_page = 2u;
++#endif
++    out_buf[3] = in_buf[1] == 1u && page <= last_page ? 0u : 1u;
++    if (out_buf[3] == 0u) {
++      if (!page) {
++        hid_keyboard_diagnostics(words);
++#ifdef HE36_RGB_TRANSPORT_RECOVERY
++      } else if (page >= 3u) {
++        he36_led_recovery_status(page - 3u, words);
++#endif
++      } else {
++        const volatile he36_rgb_frame_stats_t *stats = &g_he36_rgb_frames[page - 1u];
++        const uint32_t rgb[15] = {
++          stats->scheduled, stats->rendered, stats->changed, stats->unchanged,
++          stats->started, stats->completed, stats->errors, stats->missed,
++          stats->obsolete, stats->encoding_restarts, stats->max_render_ticks,
++          stats->max_encode_us, stats->interval_us, stats->max_interval_us,
++          stats->completed_millifps,
++        };
++        memcpy(words, rgb, sizeof(rgb));
++      }
++    }
++    memcpy(out_buf + 4, words, sizeof(words));
++    return;
++  }
++#endif
++#ifdef HE36_USB_STATUS_PAGES
++  case HE36_COMMAND_USB_STATUS_PAGES: {
++    uint32_t words[14] = {0};
++    const uint8_t page = in_buf[2];
++    memset(out_buf, 0, RAW_HID_EP_SIZE);
++    out_buf[0] = HE36_COMMAND_USB_STATUS_PAGES;
++    uint8_t version = 1u, page_count = 3u;
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++    if (in_buf[3] == 2u) {
++      version = 2u;
++      page_count = HE36_USB_PERF_PAGE_COUNT;
++    }
++#endif
++    out_buf[1] = in_buf[1] || in_buf[3] != version || page >= page_count;
++    out_buf[2] = version;
++    out_buf[3] = page;
++    out_buf[4] = page_count;
++    if (!out_buf[1]) {
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++      if (page >= 3u) {
++        he36_usb_perf_page(page, words);
++      } else
++#endif
++      {
++        hid_keyboard_status_page(page, words);
++#ifdef HE36_USB_REMOTE_WAKEUP
++        he36_usb_power_status(page, words);
++#endif
++      }
++      for (unsigned i = 0; i < 14u; ++i) {
++        for (unsigned byte = 0; byte < 4u; ++byte)
++          out_buf[8u + 4u * i + byte] = (uint8_t)(words[i] >> (8u * byte));
++      }
++    }
++    return;
++  }
++#endif
 +  case HE36_COMMAND_SCAN_STATS:
 +    he36_scan_stats_command(out_buf);
 +    return;
++#ifdef HE36_FOUNDATION_APP
++  case HE36_COMMAND_SCAN_DIAGNOSTICS:
++    he36_scan_diagnostics_command(out_buf);
++    return;
++#ifdef HE36_SCAN_DIAGNOSTICS
++  case HE36_COMMAND_SCAN_TELEMETRY:
++    he36_scan_telemetry_command(in_buf, out_buf);
++    return;
++#endif
++#endif
++#if defined(HE36_RGB_EFFECTS) && defined(HE36_PERSISTENT_SETTINGS)
++  case HE36_COMMAND_ADC_TUNING:
++    if (!he36_adc_tuning_process(in_buf, out_buf)) {
++      success = false;
++      break;
++    }
++    return;
++#endif
 +  case HE36_COMMAND_USB_POLLING:
 +    he36_usb_polling_command(in_buf, out_buf);
 +    return;
@@ -265,7 +929,15 @@ index f4d5e59..16f8b9e 100644
 +    memset(out_buf, 0, sizeof(out_buf));
 +    out_buf[0] = 0x99;
 +    recovery_requested = true;
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++    hid_keyboard_queue_enter_recovery();
++#endif
 +    return;
++#ifdef HE36_PER_KEY_CALIBRATION
++  case HE36_CAL_COMMAND:
++    he36_cal_command(in_buf, out_buf);
++    return;
++#endif
 +  case 0x98: {
 +    memset(out_buf, 0, sizeof(out_buf));
 +    out_buf[0] = 0x98;
@@ -276,6 +948,13 @@ index f4d5e59..16f8b9e 100644
 +      out_buf[1] = 1;
 +      return;
 +    }
++#ifdef HE36_PER_KEY_CALIBRATION
++    if (operation == 1 && !he36_cal_set_span(key, span)) {
++      out_buf[1] = 1;
++      return;
++    }
++    const uint16_t saved = he36_cal_legacy_span(key);
++#else
 +    if (operation == 1) {
 +      const uint16_t value = span ? HE36_CALIBRATION_MANUAL | span : 0;
 +      if (!EECONFIG_WRITE(bottom_out_threshold[key], &value)) {
@@ -285,6 +964,7 @@ index f4d5e59..16f8b9e 100644
 +      matrix_apply_calibration_threshold(key);
 +    }
 +    const uint16_t saved = eeconfig->bottom_out_threshold[key];
++#endif
 +    out_buf[2] = key;
 +    out_buf[3] = (uint8_t)saved;
 +    out_buf[4] = (uint8_t)(saved >> 8);
@@ -295,7 +975,7 @@ index f4d5e59..16f8b9e 100644
    default: {
      // Unknown command
      success = false;
-@@ -488,7 +603,24 @@ void command_task(void) {
+@@ -488,7 +744,24 @@ void command_task(void) {
    }
  
    if (command_response_pending && tud_hid_n_ready(USB_ITF_RAW_HID) &&
@@ -324,6 +1004,157 @@ index f4d5e59..16f8b9e 100644
 +  }
 +#endif
 +}
+diff --git a/src/deferred_actions.c b/src/deferred_actions.c
+index 8f26598..f399d09 100644
+--- a/src/deferred_actions.c
++++ b/src/deferred_actions.c
+@@ -16,95 +16,84 @@
+ #include "deferred_actions.h"
+ 
+ #include "eeconfig.h"
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++#include "hid.h"
++#endif
+ #include "layout.h"
+ 
+-// Lock for the deferred action queue
+-static bool queue_lock;
+-
+-// Deferred action queue
+-static uint32_t queue_head;
+-static uint32_t queue_size;
++/* The queue and its callers run in foreground. A separate ready buffer allows
++ * an executed tap to enqueue its release without invalidating traversal. */
++static unsigned queue_size;
+ static deferred_action_t queue[MAX_DEFERRED_ACTIONS];
+ 
+ static void deferred_action_execute(const deferred_action_t *action) {
+-  static deferred_action_t deferred_action = {0};
+-
+   switch (action->type) {
+   case DEFERRED_ACTION_TYPE_PRESS:
+-    layout_register(action->key, action->keycode);
++    layout_register_owned(action->owner, action->key, action->keycode);
+     break;
+ 
+   case DEFERRED_ACTION_TYPE_RELEASE:
+-    layout_unregister(action->key, action->keycode);
++    layout_unregister_owned(action->owner, action->keycode);
+     break;
+ 
+-  case DEFERRED_ACTION_TYPE_TAP:
+-    deferred_action = (deferred_action_t){
+-        .type = DEFERRED_ACTION_TYPE_RELEASE,
+-        .key = action->key,
+-        .keycode = action->keycode,
+-    };
+-    if (deferred_action_push(&deferred_action))
+-      // We only perform the tap action if the release action was successfully
+-      // enqueued. Otherwise, the key will be stuck in the pressed state.
+-      layout_register(action->key, action->keycode);
++  case DEFERRED_ACTION_TYPE_TAP: {
++    deferred_action_t release = *action;
++    release.type = DEFERRED_ACTION_TYPE_RELEASE;
++    if (deferred_action_push(&release))
++      layout_register_owned(action->owner, action->key, action->keycode);
+     break;
++  }
+ 
+   default:
+     break;
+   }
+ }
+ 
+-void deferred_action_init(void) {}
++void deferred_action_init(void) { queue_size = 0; }
+ 
+ bool deferred_action_push(const deferred_action_t *action) {
+-  if (queue_lock || queue_size == MAX_DEFERRED_ACTIONS)
++  if (queue_size == MAX_DEFERRED_ACTIONS)
+     return false;
+ 
+-  queue_lock = true;
+-
+-  deferred_action_t *queue_tail =
+-      &queue[(queue_head + queue_size) & (MAX_DEFERRED_ACTIONS - 1)];
+-  queue_size++;
+-  *queue_tail = *action;
+-  queue_tail->ticks = CURRENT_PROFILE.tick_rate;
+-
+-  queue_lock = false;
+-
++  queue[queue_size] = *action;
++  queue[queue_size++].ticks = CURRENT_PROFILE.tick_rate;
+   return true;
+ }
+ 
+-void deferred_action_process(void) {
+-  static deferred_action_t buffer[MAX_DEFERRED_ACTIONS];
+-
+-  if (queue_lock || queue_size == 0)
+-    return;
+-
+-  queue_lock = true;
+-
+-  // Copy actions in the queue to a buffer to avoid the queue being locked while
+-  // executing those actions
+-  uint32_t action_count = 0;
+-  for (uint32_t i = 0; i < queue_size; i++) {
+-    deferred_action_t *action =
+-        &queue[(queue_head + i) & (MAX_DEFERRED_ACTIONS - 1)];
++void deferred_action_cancel(uint16_t owner) {
++  unsigned retained = 0;
++  for (unsigned i = 0; i < queue_size; ++i) {
++    if (queue[i].owner != owner)
++      queue[retained++] = queue[i];
++  }
++  queue_size = retained;
++}
+ 
+-    // Make sure the ticks are not greater than the tick rate
+-    action->ticks = M_MIN(action->ticks, CURRENT_PROFILE.tick_rate);
+-    if (action->ticks > 0) {
+-      // Decrement the ticks and skip the action if it is not ready yet
+-      action->ticks--;
+-      continue;
++void deferred_action_process(void) {
++  static deferred_action_t ready[MAX_DEFERRED_ACTIONS];
++  unsigned ready_count = 0;
++  unsigned retained = 0;
++
++  for (unsigned i = 0; i < queue_size; ++i) {
++    deferred_action_t action = queue[i];
++    action.ticks = M_MIN(action.ticks, CURRENT_PROFILE.tick_rate);
++    if (action.ticks > 0) {
++      --action.ticks;
++      queue[retained++] = action;
++    } else {
++      ready[ready_count++] = action;
+     }
+-    buffer[action_count++] = *action;
+   }
+-  // Move the head of the queue forward by the number of actions processed
+-  queue_head = (queue_head + action_count) & (MAX_DEFERRED_ACTIONS - 1);
+-  queue_size -= action_count;
+-
+-  queue_lock = false;
+-
+-  // Execute all the actions
+-  for (uint32_t i = 0; i < action_count; i++)
+-    deferred_action_execute(&buffer[i]);
++  queue_size = retained;
++
++  for (unsigned i = 0; i < ready_count; ++i) {
++    deferred_action_execute(&ready[i]);
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++    /* Adjacent outputs from the same key and phase form one chord. */
++    const bool releasing = ready[i].type == DEFERRED_ACTION_TYPE_RELEASE;
++    if (i + 1u == ready_count || ready[i].key != ready[i + 1u].key ||
++        releasing != (ready[i + 1u].type == DEFERRED_ACTION_TYPE_RELEASE))
++      hid_keyboard_commit();
++#endif
++  }
+ }
 diff --git a/src/eeconfig.c b/src/eeconfig.c
 index 3df61fa..65179ba 100644
 --- a/src/eeconfig.c
@@ -359,13 +1190,16 @@ index 3df61fa..65179ba 100644
  
  // Helper macro for writing rvalue
 diff --git a/src/hid.c b/src/hid.c
-index fc6dd21..015abf9 100644
+index fc6dd21..6394d3b 100644
 --- a/src/hid.c
 +++ b/src/hid.c
-@@ -20,14 +20,38 @@
+@@ -20,14 +20,355 @@
  #include "matrix.h"
  #include "tusb.h"
  #include "usb_descriptors.h"
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++#include "he36_usb_perf.h"
++#endif
 +#ifdef HE36_LIBHMK
 +#include "eeconfig.h"
 +#include "hardware/timer_api.h"
@@ -374,11 +1208,327 @@ index fc6dd21..015abf9 100644
 +#ifdef HE36_RGB_EFFECTS
 +#include "he36_settings.h"
 +#endif
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++#include "he36_usb_polling.h"
++#endif
  
- // Track how many keys are currently in the 6KRO part of the report
- static uint8_t num_6kro_keys;
+-// Track how many keys are currently in the 6KRO part of the report
+-static uint8_t num_6kro_keys;
++#ifndef HE36_COMPAT_STAGE
++#define HE36_COMPAT_STAGE 0
++#endif
++#if HE36_COMPAT_STAGE >= 2 && defined(HE36_PER_KEY_CALIBRATION)
++#include "he36_calibration.h"
++#endif
++
++/* keycode_to_hid assigns one keycode per usage within each report class.
++ * Layout pairs these operations using an explicit owner slot. */
++static uint16_t usage_holds[SP_MOUSE_BUTTON_5 + 1];
++static uint8_t keyboard_order[KC_LANGUAGE_5 - KC_A + 1];
++static uint8_t keyboard_count;
++static uint8_t control_order[KC_LAUNCHPAD - KC_SYSTEM_POWER + 1];
++static uint8_t control_count;
++static uint8_t reports_sent;
  static hid_nkro_kb_report_t kb_report;
++#ifdef HE36_USB_RELIABLE_KEYBOARD
++static const hid_nkro_kb_report_t neutral_keyboard;
++#if HE36_COMPAT_STAGE >= 1
++enum { KEYBOARD_BOOT_LEN = 8 };
++_Static_assert(sizeof(hid_keyboard_report_t) == KEYBOARD_BOOT_LEN, "boot keyboard size");
++_Static_assert(sizeof(hid_nkro_kb_report_t) == 28, "NKRO keyboard size");
++static uint8_t keyboard_protocol;
++static uint32_t keyboard_generation;
++#endif
++#if HE36_COMPAT_STAGE >= 2
++static uint32_t keyboard_last_complete_ms;
++static uint8_t keyboard_idle_rate, host_led_state;
++static bool keyboard_idle_explicit, host_led_valid;
++
++static unsigned keyboard_idle_ms(void) {
++  /* The bundled GET_IDLE state defaults to zero until a host override.
++   * Use a slow compatibility heartbeat in boot only before that override. */
++  return !keyboard_idle_explicit && keyboard_protocol == HID_PROTOCOL_BOOT
++      ? 500u : keyboard_idle_rate * 4u;
++}
++
++bool hid_keyboard_host_leds(uint8_t *state) {
++  *state = host_led_state;
++  return host_led_valid && tud_mounted();
++}
++#endif
++static struct {
++  hid_nkro_kb_report_t in_flight;
++  hid_nkro_kb_report_t completed;
++  uint32_t submitted_at;
++#if HE36_COMPAT_STAGE >= 1
++  uint8_t boot_wire[KEYBOARD_BOOT_LEN];
++  uint32_t wire_generation;
++  uint8_t wire_length;
++#endif
++  bool in_flight_valid;
++  bool completed_valid;
++  bool await_session_drain;
++  bool suppressed;
++  bool neutral_pending;
++} keyboard_transport;
++
++/* Debugger-visible evidence for this stage, without new wire commands. */
++static volatile struct {
++  uint32_t failed;
++  uint32_t unexpected;
++  uint32_t bad_length;
++  uint32_t ready_without_completion;
++  uint32_t max_pending_ms;
++#ifdef HE36_USB_STATUS_PAGES
++  uint32_t attempted, accepted, completed, neutral_completed, max_queue_wait_ms;
++#endif
++} keyboard_transport_stats;
++
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++enum { KEYBOARD_QUEUE_SIZE = 8 };
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++_Static_assert(KEYBOARD_QUEUE_SIZE == HE36_USB_PERF_QUEUE_SLOTS, "profiling queue slots");
++#endif
++typedef struct {
++  hid_nkro_kb_report_t report;
++  uint32_t committed_at;
++} keyboard_transition_t;
++
++static struct {
++  keyboard_transition_t entries[KEYBOARD_QUEUE_SIZE];
++  uint8_t head, count, max_age_ms;
++  bool in_flight_from_queue;
++  bool dirty;
++  bool recovery;
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++  bool rearm_queued;
++#endif
++} keyboard_queue;
++
++static volatile struct {
++  uint32_t discarded;
++  uint32_t overflows;
++  uint32_t expired;
++  uint32_t commits_during_resync;
++  uint8_t high_water;
++} keyboard_queue_stats;
++
++static void keyboard_queue_discard(void) {
++  /* The head may still be owned by TinyUSB. Only discard its queue record. */
++  keyboard_queue_stats.discarded += keyboard_queue.count;
++  keyboard_queue.head = keyboard_queue.count = 0;
++  keyboard_queue.in_flight_from_queue = false;
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++  keyboard_queue.rearm_queued = false;
++#endif
++}
++
++void hid_keyboard_queue_barrier(void) {
++  keyboard_queue_discard();
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++  he36_usb_perf_barrier();
++#endif
++  keyboard_transport.neutral_pending = true;
++}
++
++#ifdef HE36_USB_REMOTE_WAKEUP
++void hid_keyboard_suspend_boundary(void) {
++  /* The controller still owns submitted bytes. Retire their completion
++   * normally, but keep it from acknowledging the post-suspend neutral. */
++  ++keyboard_generation;
++  keyboard_transport.completed_valid = false;
++  hid_keyboard_queue_barrier();
++}
++#endif
++
++void hid_keyboard_queue_enter_recovery(void) {
++  hid_keyboard_queue_barrier();
++  keyboard_queue.recovery = true;
++}
++
++void hid_keyboard_commit(void) {
++  if (!keyboard_queue.dirty)
++    return;
++  keyboard_queue.dirty = false;
++  if (!tud_mounted() || tud_suspended() || keyboard_transport.await_session_drain ||
++      keyboard_queue.recovery)
++    return;
++#ifdef HE36_RGB_EFFECTS
++  if (he36_input_suppressed)
++    return;
++#endif
++  if (keyboard_transport.neutral_pending) {
++    ++keyboard_queue_stats.commits_during_resync;
++    return;
++  }
++  const unsigned tail = (keyboard_queue.head + keyboard_queue.count) % KEYBOARD_QUEUE_SIZE;
++  const hid_nkro_kb_report_t *last = NULL;
++  if (keyboard_queue.count)
++    last = &keyboard_queue.entries[(tail + KEYBOARD_QUEUE_SIZE - 1u) % KEYBOARD_QUEUE_SIZE].report;
++  else if (keyboard_transport.in_flight_valid)
++    last = &keyboard_transport.in_flight;
++  else if (keyboard_transport.completed_valid)
++    last = &keyboard_transport.completed;
++  if (last && last->modifiers == kb_report.modifiers &&
++      memcmp(last->bitmap, kb_report.bitmap, sizeof(kb_report.bitmap)) == 0)
++    return;
++
++  if (keyboard_queue.count == KEYBOARD_QUEUE_SIZE) {
++    ++keyboard_queue_stats.overflows;
++    ++keyboard_queue_stats.discarded; /* The incoming transition also did not fit. */
++    hid_keyboard_queue_barrier();
++    return;
++  }
++  keyboard_queue.entries[tail] = (keyboard_transition_t){kb_report, timer_read()};
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++  he36_usb_perf_commit(tail);
++#endif
++  ++keyboard_queue.count;
++  if (keyboard_queue.count > keyboard_queue_stats.high_water)
++    keyboard_queue_stats.high_water = keyboard_queue.count;
++}
++#endif
++
++#ifdef HE36_TRANSPORT_DIAGNOSTICS
++void hid_keyboard_diagnostics(uint32_t words[15]) {
++  words[0] = keyboard_queue.count;
++  words[1] = KEYBOARD_QUEUE_SIZE;
++  words[2] = keyboard_queue_stats.high_water;
++  words[3] = keyboard_queue_stats.overflows;
++  words[4] = keyboard_queue_stats.expired;
++  words[5] = keyboard_queue_stats.discarded;
++  words[6] = keyboard_queue_stats.commits_during_resync;
++  words[7] = keyboard_transport_stats.failed;
++  words[8] = keyboard_transport_stats.unexpected;
++  words[9] = keyboard_transport_stats.bad_length;
++  words[10] = keyboard_transport_stats.ready_without_completion;
++  words[11] = keyboard_transport_stats.max_pending_ms;
++  words[12] = keyboard_queue.max_age_ms;
++}
++#endif
++
++#if HE36_COMPAT_STAGE >= 1
++/* Canonical snapshots contain a six-key prefix and the complete usage bitmap.
++ * Rollover is decided from this snapshot, never from the live ownership count. */
++static uint8_t keyboard_encode_boot(const hid_nkro_kb_report_t *logical,
++                                     uint8_t output[KEYBOARD_BOOT_LEN]) {
++  memcpy(output, logical, KEYBOARD_BOOT_LEN);
++  output[1] = 0;
++  unsigned count = 0;
++  for (unsigned i = 0; i < sizeof(logical->bitmap); ++i) {
++    for (unsigned bits = logical->bitmap[i]; bits; bits &= bits - 1u) {
++      if (++count > 6u) {
++        memset(output + 2, 0x01, 6u); /* ErrorRollOver */
++        return KEYBOARD_BOOT_LEN;
++      }
++    }
++  }
++  return KEYBOARD_BOOT_LEN;
++}
++
++static const void *keyboard_wire_report(const hid_nkro_kb_report_t *logical,
++                                         uint8_t boot[KEYBOARD_BOOT_LEN], uint8_t *size) {
++  if (keyboard_protocol == HID_PROTOCOL_BOOT) {
++    *size = keyboard_encode_boot(logical, boot);
++    return boot;
++  }
++  *size = sizeof(*logical);
++  return logical;
++}
++
++void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol) {
++  if (instance != USB_ITF_KEYBOARD || protocol > HID_PROTOCOL_REPORT ||
++      protocol == keyboard_protocol || !tud_mounted())
++    return;
++  keyboard_protocol = protocol;
++  ++keyboard_generation;
++  keyboard_transport.completed_valid = false;
++  /* SET_PROTOCOL is reported after the control ACK. Keep the old transfer
++   * immutable until TinyUSB retires it, then synchronize in the new format. */
++  hid_keyboard_queue_barrier();
++  keyboard_transport.await_session_drain = true;
++}
++#endif
++
++#ifdef HE36_USB_STATUS_PAGES
++void hid_keyboard_status_page(uint8_t page, uint32_t words[14]) {
++  if (page == 0u) {
++    const bool mounted = tud_mounted();
++    const bool high_speed = tud_speed_get() == TUSB_SPEED_HIGH;
++    words[0] = mounted ? (high_speed ? 2u : 1u) : 0u;
++    words[1] = he36_polling_requested(eeconfig->options.raw);
++    words[2] = he36_usb_boot_interval();
++    words[3] = he36_usb_polling_interval(high_speed);
++    words[4] = mounted;
++    words[5] = tud_suspended();
++    words[6] = tud_hid_n_get_protocol(USB_ITF_KEYBOARD);
++#if HE36_COMPAT_STAGE >= 1
++    words[7] = keyboard_protocol == HID_PROTOCOL_BOOT ? KEYBOARD_BOOT_LEN : sizeof(kb_report);
++#if HE36_COMPAT_STAGE >= 2
++    words[8] = keyboard_idle_ms();
++#endif
++#else
++    words[7] = sizeof(kb_report);
++#endif
++  } else if (page == 1u) {
++    words[0] = keyboard_transport_stats.attempted;
++    words[1] = keyboard_transport_stats.accepted;
++    words[2] = words[0] - words[1];
++    words[3] = keyboard_transport_stats.completed;
++    words[4] = keyboard_transport_stats.failed;
++    words[5] = keyboard_transport_stats.unexpected;
++    words[6] = keyboard_transport_stats.bad_length;
++    words[7] = keyboard_transport_stats.ready_without_completion;
++    words[8] = keyboard_transport.in_flight_valid;
++    words[9] = keyboard_transport_stats.max_pending_ms;
++  } else {
++    words[0] = keyboard_queue.count;
++    words[1] = keyboard_queue_stats.high_water;
++    words[2] = KEYBOARD_QUEUE_SIZE;
++    words[3] = keyboard_queue_stats.overflows;
++    words[4] = keyboard_queue_stats.expired;
++    words[5] = keyboard_queue_stats.discarded;
++    words[6] = keyboard_queue_stats.commits_during_resync;
++    words[7] = keyboard_transport_stats.neutral_completed;
++    words[8] = keyboard_transport_stats.max_queue_wait_ms;
++    words[9] = keyboard_queue.max_age_ms;
++  }
++}
++#endif
++
++static void keyboard_retire_transfer(void) {
++  if (keyboard_transport.in_flight_valid) {
++    const uint32_t age = timer_read() - keyboard_transport.submitted_at;
++    if (age > keyboard_transport_stats.max_pending_ms)
++      keyboard_transport_stats.max_pending_ms = age;
++    keyboard_transport.in_flight_valid = false;
++  }
++}
++
++void hid_keyboard_transport_reset(void) {
++  keyboard_retire_transfer();
++#if HE36_COMPAT_STAGE >= 1
++  ++keyboard_generation;
++  keyboard_protocol = tud_mounted() && tud_hid_n_get_protocol(USB_ITF_KEYBOARD) == HID_PROTOCOL_BOOT
++      ? HID_PROTOCOL_BOOT : HID_PROTOCOL_REPORT;
++#endif
++#if HE36_COMPAT_STAGE >= 2
++  keyboard_idle_rate = 0;
++  keyboard_idle_explicit = false;
++  host_led_valid = false;
++  host_led_state = 0;
++#endif
++  keyboard_transport.completed_valid = false;
++  keyboard_transport.await_session_drain = true;
++  keyboard_transport.suppressed = false;
++  keyboard_transport.neutral_pending = false;
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++  keyboard_queue_discard();
++#endif
++}
++#else
 +static hid_nkro_kb_report_t prev_kb_report;
++#endif
  
  static uint16_t system_report;
 +static uint16_t prev_system_report;
@@ -401,20 +1551,140 @@ index fc6dd21..015abf9 100644
  
  #if !defined(HID_DISABLED)
  /**
-@@ -38,14 +62,23 @@ static hid_mouse_report_t mouse_report;
+@@ -38,14 +379,175 @@ static hid_mouse_report_t mouse_report;
   * @return None
   */
  static void hid_send_keyboard_report(void) {
 -  static hid_nkro_kb_report_t prev_kb_report = {0};
--
++#ifdef HE36_USB_RELIABLE_KEYBOARD
++  if (!tud_mounted()) {
++    if (!keyboard_transport.await_session_drain)
++      hid_keyboard_transport_reset();
++    return;
++  }
++
++#ifdef HE36_RGB_EFFECTS
++  const bool suppressed = he36_input_suppressed;
++#else
++  const bool suppressed = false;
++#endif
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++  if (suppressed && !keyboard_transport.suppressed)
++    hid_keyboard_queue_barrier();
++  keyboard_transport.suppressed = suppressed;
++  if (tud_suspended()) {
++    if (keyboard_queue.count)
++      hid_keyboard_queue_barrier();
++    return;
++  }
++  if (keyboard_queue.count &&
++      timer_elapsed(keyboard_queue.entries[keyboard_queue.head].committed_at) >=
++          keyboard_queue.max_age_ms) {
++    ++keyboard_queue_stats.expired;
++    hid_keyboard_queue_barrier();
++  }
++  if (keyboard_queue.recovery && !keyboard_transport.neutral_pending)
++    return;
++  const bool from_queue = keyboard_queue.count && !keyboard_transport.neutral_pending;
++#else
++  if (suppressed && !keyboard_transport.suppressed)
++    keyboard_transport.neutral_pending = true;
++  keyboard_transport.suppressed = suppressed;
++  const hid_nkro_kb_report_t *out = suppressed || keyboard_transport.neutral_pending
++      ? &neutral_keyboard : &kb_report;
++#endif
++
++  if (keyboard_transport.in_flight_valid) {
++    /* TinyUSB keeps busy set until foreground dispatch. If it is already
++     * clear and there is no queued work, the old buffer is no longer owned
++     * by the stack. Retire it without crediting it as delivered. While busy
++     * (including a host pause), elapsed time is never permission to reuse it. */
++    if (tud_hid_n_ready(USB_ITF_KEYBOARD) && !tud_task_event_ready()) {
++      ++keyboard_transport_stats.ready_without_completion;
++      keyboard_retire_transfer();
++      keyboard_transport.completed_valid = false;
++    }
++    return;
++  }
++
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++  const hid_nkro_kb_report_t *out = suppressed || keyboard_transport.neutral_pending
++      ? &neutral_keyboard : &kb_report;
++  if (from_queue)
++    out = &keyboard_queue.entries[keyboard_queue.head].report;
++#endif
++  if (
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++      !from_queue &&
++#endif
++      !keyboard_transport.neutral_pending && keyboard_transport.completed_valid &&
++      memcmp(&keyboard_transport.completed, out, sizeof(*out)) == 0) {
++#if HE36_COMPAT_STAGE >= 2
++    const unsigned idle_ms = keyboard_idle_ms();
++    if (!idle_ms || timer_elapsed(keyboard_last_complete_ms) < idle_ms)
++      return;
++#else
++    return;
++#endif
++  }
++  if (!tud_hid_n_ready(USB_ITF_KEYBOARD))
++    return;
++  if (keyboard_transport.await_session_drain) {
++    if (tud_task_event_ready())
++      return;
++    keyboard_transport.await_session_drain = false;
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++    /* Four configured periods with a 4 ms floor for high-speed intervals. */
++    keyboard_queue.max_age_ms = 4u * he36_usb_polling_interval(false);
++#endif
++  }
+ 
 -  if (memcmp(&prev_kb_report, &kb_report, sizeof(prev_kb_report)) == 0)
++  /* hidd copies the packet. Its callback runs in tud_task(), never in this
++   * submit call. Keep a separate immutable snapshot for that acknowledgement. */
++  keyboard_transport.in_flight = *out;
++#ifdef HE36_USB_STATUS_PAGES
++  ++keyboard_transport_stats.attempted;
++#endif
++#if HE36_COMPAT_STAGE >= 1
++  const void *wire = keyboard_wire_report(&keyboard_transport.in_flight,
++      keyboard_transport.boot_wire, &keyboard_transport.wire_length);
++  keyboard_transport.wire_generation = keyboard_generation;
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++  const uint32_t observation_sequence = he36_usb_perf_in_sequence;
++  const uint32_t arm_started = he36_usb_perf_tick();
++#endif
++  if (tud_hid_n_report(USB_ITF_KEYBOARD, 0, wire, keyboard_transport.wire_length))
++#else
++  if (tud_hid_n_report(USB_ITF_KEYBOARD, 0, &keyboard_transport.in_flight, sizeof(*out)))
++#endif
++  {
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++    he36_usb_perf_armed(arm_started, observation_sequence, from_queue ? keyboard_queue.head : -1);
++#endif
++    keyboard_transport.submitted_at = timer_read();
++#ifdef HE36_USB_STATUS_PAGES
++    ++keyboard_transport_stats.accepted;
++    if (from_queue) {
++      const uint32_t age = keyboard_transport.submitted_at -
++                           keyboard_queue.entries[keyboard_queue.head].committed_at;
++      if (age > keyboard_transport_stats.max_queue_wait_ms)
++        keyboard_transport_stats.max_queue_wait_ms = age;
++    }
++#endif
++    keyboard_transport.in_flight_valid = true;
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++    keyboard_queue.in_flight_from_queue = from_queue;
++#endif
++  }
++#else
 +#ifdef HE36_RGB_EFFECTS
 +  static const hid_nkro_kb_report_t released = {0};
 +  const hid_nkro_kb_report_t *out = he36_input_suppressed ? &released : &kb_report;
 +#else
 +  const hid_nkro_kb_report_t *out = &kb_report;
 +#endif
-+  if (memcmp(&prev_kb_report, out, sizeof(prev_kb_report)) == 0)
++  if ((reports_sent & 1u) && memcmp(&prev_kb_report, out, sizeof(prev_kb_report)) == 0)
      // Don't send the report if it hasn't changed
      return;
  
@@ -425,12 +1695,43 @@ index fc6dd21..015abf9 100644
 +  if (!tud_hid_n_ready(USB_ITF_KEYBOARD))
 +    return;
 +
-+  if (tud_hid_n_report(USB_ITF_KEYBOARD, 0, out, sizeof(*out)))
++  if (tud_hid_n_report(USB_ITF_KEYBOARD, 0, out, sizeof(*out))) {
 +    prev_kb_report = *out;
++    reports_sent |= 1u;
++  }
++#endif
++}
++#endif
++
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++void hid_keyboard_rearm_queued(void) {
++#ifndef HID_DISABLED
++  if (!keyboard_queue.rearm_queued)
++    return;
++  keyboard_queue.rearm_queued = false;
++  /* Leave pending USB events and calibration/suppression changes to the
++   * normal foreground path. The sender still checks queue age and ownership. */
++  if (tud_task_event_ready() || he36_input_suppressed || he36_cal_guided())
++    return;
++  hid_send_keyboard_report();
++#endif
++}
++#endif
++
++#ifdef HE36_USB_KEYBOARD_EARLY_DISPATCH
++/* Provided by the application-only TinyUSB patch. */
++void he36_tud_task_one(void);
++
++void hid_keyboard_dispatch_early(void) {
++  if (!keyboard_transport.in_flight_valid || !tud_mounted() ||
++      tud_suspended() || !tud_task_event_ready())
++    return;
++  he36_tud_task_one();
++  hid_keyboard_rearm_queued();
  }
  #endif
  
-@@ -57,40 +90,74 @@ static void hid_send_keyboard_report(void) {
+@@ -57,40 +559,80 @@ static void hid_send_keyboard_report(void) {
   * @return None
   */
  static void hid_send_hid_report(uint8_t starting_report_id) {
@@ -448,7 +1749,7 @@ index fc6dd21..015abf9 100644
 +#ifdef HE36_RGB_EFFECTS
 +      if (he36_input_suppressed) out = 0;
 +#endif
-+      if (out == prev_system_report)
++      if ((reports_sent & (1u << report_id)) && out == prev_system_report)
          // Don't send the report if it hasn't changed
          break;
 -      prev_system_report = system_report;
@@ -456,8 +1757,10 @@ index fc6dd21..015abf9 100644
 -                       sizeof(system_report));
 +      if (!tud_hid_n_ready(USB_ITF_HID))
 +        return;
-+      if (tud_hid_n_report(USB_ITF_HID, report_id, &out, sizeof(out)))
++      if (tud_hid_n_report(USB_ITF_HID, report_id, &out, sizeof(out))) {
 +        prev_system_report = out;
++        reports_sent |= 1u << report_id;
++      }
        return;
 +    }
  
@@ -468,7 +1771,7 @@ index fc6dd21..015abf9 100644
 +#ifdef HE36_RGB_EFFECTS
 +      if (he36_input_suppressed) out = 0;
 +#endif
-+      if (out == prev_consumer_report)
++      if ((reports_sent & (1u << report_id)) && out == prev_consumer_report)
          // Don't send the report if it hasn't changed
          break;
 -      prev_consumer_report = consumer_report;
@@ -476,8 +1779,10 @@ index fc6dd21..015abf9 100644
 -                       sizeof(consumer_report));
 +      if (!tud_hid_n_ready(USB_ITF_HID))
 +        return;
-+      if (tud_hid_n_report(USB_ITF_HID, report_id, &out, sizeof(out)))
++      if (tud_hid_n_report(USB_ITF_HID, report_id, &out, sizeof(out))) {
 +        prev_consumer_report = out;
++        reports_sent |= 1u << report_id;
++      }
        return;
 +    }
  
@@ -504,7 +1809,8 @@ index fc6dd21..015abf9 100644
 +        report.y = (int8_t)(speed * ((mouse_motion[1] != 0) - (mouse_motion[0] != 0)));
 +      }
 +#endif
-+      if (memcmp(&prev_mouse_report, &buttons,
++      if ((reports_sent & (1u << report_id)) &&
++          memcmp(&prev_mouse_report, &buttons,
 +                 sizeof(prev_mouse_report)) == 0 && !report.x && !report.y)
          // Don't send the report if it hasn't changed
          break;
@@ -515,6 +1821,7 @@ index fc6dd21..015abf9 100644
 +        return;
 +      if (tud_hid_n_report(USB_ITF_HID, report_id, &report, sizeof(report))) {
 +        prev_mouse_report = buttons;
++        reports_sent |= 1u << report_id;
 +#ifdef HE36_LIBHMK
 +        if (report.x || report.y)
 +          last_mouse_move = now;
@@ -525,15 +1832,20 @@ index fc6dd21..015abf9 100644
  
      default:
        break;
-@@ -98,9 +165,29 @@ static void hid_send_hid_report(uint8_t starting_report_id) {
+@@ -98,96 +640,119 @@ static void hid_send_hid_report(uint8_t starting_report_id) {
    }
  }
  
 -void hid_init(void) {}
 +void hid_init(void) {
-+  num_6kro_keys = 0;
++  keyboard_count = 0;
++  control_count = 0;
++  memset(usage_holds, 0, sizeof(usage_holds));
++  hid_reset_reports();
 +  memset(&kb_report, 0, sizeof(kb_report));
++#ifndef HE36_USB_RELIABLE_KEYBOARD
 +  memset(&prev_kb_report, 0, sizeof(prev_kb_report));
++#endif
 +  system_report = 0;
 +  prev_system_report = 0;
 +  consumer_report = 0;
@@ -546,31 +1858,178 @@ index fc6dd21..015abf9 100644
 +#endif
 +}
  
- void hid_keycode_add(uint8_t keycode) {
-+#ifdef HE36_LIBHMK
-+  if (keycode >= SP_MOUSE_MOVE_UP && keycode <= SP_MOUSE_MOVE_RIGHT) {
-+    mouse_motion_change(keycode, true);
-+    return;
-+  }
+-void hid_keycode_add(uint8_t keycode) {
+-  const uint16_t hid_code = keycode_to_hid[keycode];
++void hid_reset_reports(void) {
++  reports_sent = 0;
++#ifdef HE36_USB_RELIABLE_KEYBOARD
++  hid_keyboard_transport_reset();
 +#endif
-   const uint16_t hid_code = keycode_to_hid[keycode];
++}
  
-   if (!hid_code)
-@@ -151,6 +238,12 @@ void hid_keycode_add(uint8_t keycode) {
+-  if (!hid_code)
+-    // No HID code for this keycode
++static void update_order(uint8_t *order, uint8_t *count, uint8_t keycode,
++                         bool pressed) {
++  if (pressed) {
++    order[(*count)++] = keycode;
+     return;
+-
+-  bool found = false;
+-  switch (keycode) {
+-  case KEYBOARD_KEYCODE_RANGE:
+-    for (uint32_t i = 0; i < num_6kro_keys; i++) {
+-      if (kb_report.keycodes[i] == hid_code) {
+-        found = true;
+-        break;
+-      }
+-    }
+-
+-    if (!found) {
+-      if (num_6kro_keys == 6) {
+-        // If the 6KRO report is full, remove the oldest key
+-        for (uint32_t i = 0; i < 5; i++)
+-          kb_report.keycodes[i] = kb_report.keycodes[i + 1];
+-        num_6kro_keys--;
+-      }
+-      kb_report.keycodes[num_6kro_keys++] = hid_code;
++  }
++  for (unsigned i = 0; i < *count; ++i) {
++    if (order[i] == keycode) {
++      --*count;
++      memmove(order + i, order + i + 1, *count - i);
++      return;
+     }
+-    kb_report.bitmap[hid_code / 8] |= 1 << (hid_code & 7);
+-    break;
+-
+-  case MODIFIER_KEYCODE_RANGE:
+-    kb_report.modifiers |= hid_code;
+-    break;
+-
+-  case SYSTEM_KEYCODE_RANGE:
+-    system_report = hid_code;
+-    break;
+-
+-  case CONSUMER_KEYCODE_RANGE:
+-    consumer_report = hid_code;
+-    break;
+-
+-  case MOUSE_KEYCODE_RANGE:
+-    mouse_report.buttons |= hid_code;
+-    break;
+-
+-  default:
+-    break;
+   }
  }
  
- void hid_keycode_remove(uint8_t keycode) {
+-void hid_keycode_remove(uint8_t keycode) {
++static void hid_change_usage(uint8_t keycode, bool pressed) {
 +#ifdef HE36_LIBHMK
 +  if (keycode >= SP_MOUSE_MOVE_UP && keycode <= SP_MOUSE_MOVE_RIGHT) {
-+    mouse_motion_change(keycode, false);
++    mouse_motion_change(keycode, pressed);
 +    return;
 +  }
 +#endif
    const uint16_t hid_code = keycode_to_hid[keycode];
+-
+-  if (!hid_code)
+-    // No HID code for this keycode
++  if (!hid_code || keycode >= sizeof(usage_holds) / sizeof(usage_holds[0]))
+     return;
  
-   if (!hid_code)
-@@ -197,21 +290,11 @@ void hid_keycode_remove(uint8_t keycode) {
++  uint16_t *count = &usage_holds[keycode];
++  if (pressed) {
++    if (*count == UINT16_MAX || (*count)++ != 0)
++      return;
++  } else {
++    if (*count == 0 || --(*count) != 0)
++      return;
++  }
++
+   switch (keycode) {
+-  case KEYBOARD_KEYCODE_RANGE:
+-    for (uint32_t i = 0; i < num_6kro_keys; i++) {
+-      if (kb_report.keycodes[i] == hid_code) {
+-        memmove(kb_report.keycodes + i, kb_report.keycodes + i + 1,
+-                sizeof(uint8_t) * (num_6kro_keys - i - 1));
+-        num_6kro_keys--;
+-        break;
+-      }
+-    }
+-    kb_report.bitmap[hid_code / 8] &= ~(1 << (hid_code & 7));
++  case KEYBOARD_KEYCODE_RANGE: {
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++    keyboard_queue.dirty = true;
++#endif
++    const uint8_t bit = 1u << (hid_code & 7u);
++    if (pressed)
++      kb_report.bitmap[hid_code / 8] |= bit;
++    else
++      kb_report.bitmap[hid_code / 8] &= ~bit;
++    update_order(keyboard_order, &keyboard_count, keycode, pressed);
++    const unsigned available = sizeof(kb_report.keycodes);
++    const unsigned used = M_MIN(available, keyboard_count);
++    memset(kb_report.keycodes, 0, available);
++    for (unsigned i = 0; i < used; ++i)
++      kb_report.keycodes[i] = keycode_to_hid[keyboard_order[keyboard_count - used + i]];
+     break;
++  }
  
+   case MODIFIER_KEYCODE_RANGE:
+-    kb_report.modifiers &= ~hid_code;
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++    keyboard_queue.dirty = true;
++#endif
++    if (pressed)
++      kb_report.modifiers |= hid_code;
++    else
++      kb_report.modifiers &= ~hid_code;
+     break;
+ 
+   case SYSTEM_KEYCODE_RANGE:
+-    if (system_report == hid_code)
+-      // Only remove the system report if it matches the one we're trying to
+-      system_report = 0;
+-    break;
+-
+-  case CONSUMER_KEYCODE_RANGE:
+-    if (consumer_report == hid_code)
+-      // Only remove the consumer report if it matches the one we're trying to
+-      consumer_report = 0;
++  case CONSUMER_KEYCODE_RANGE: {
++    const bool system = keycode <= KC_SYSTEM_WAKE;
++    uint16_t *control = system ? &system_report : &consumer_report;
++    update_order(control_order, &control_count, keycode, pressed);
++    *control = 0;
++    for (unsigned i = control_count; i > 0; --i) {
++      const uint8_t held = control_order[i - 1];
++      if ((held <= KC_SYSTEM_WAKE) == system) {
++        *control = keycode_to_hid[held];
++        break;
++      }
++    }
+     break;
++  }
+ 
+   case MOUSE_KEYCODE_RANGE:
+-    mouse_report.buttons &= ~hid_code;
++    if (pressed)
++      mouse_report.buttons |= hid_code;
++    else
++      mouse_report.buttons &= ~hid_code;
+     break;
+ 
+   default:
+@@ -195,23 +760,17 @@ void hid_keycode_remove(uint8_t keycode) {
+   }
+ }
+ 
++/* Called after layout validates an owner transition. */
++void hid_keycode_add(uint8_t keycode) { hid_change_usage(keycode, true); }
++void hid_keycode_remove(uint8_t keycode) { hid_change_usage(keycode, false); }
++
  void hid_send_reports(void) {
  #if !defined(HID_DISABLED)
 -  if (tud_suspended())
@@ -595,11 +2054,177 @@ index fc6dd21..015abf9 100644
    hid_send_hid_report(REPORT_ID_SYSTEM_CONTROL);
  #endif
  }
+@@ -223,12 +782,55 @@ void hid_send_reports(void) {
+ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
+                                hid_report_type_t report_type, uint8_t *buffer,
+                                uint16_t reqlen) {
++#if HE36_COMPAT_STAGE >= 2
++  if (instance != USB_ITF_KEYBOARD || report_id || !buffer || !reqlen || !tud_mounted())
++    return 0;
++  if (report_type == HID_REPORT_TYPE_OUTPUT) {
++    if (!host_led_valid)
++      return 0;
++    buffer[0] = host_led_state;
++    return 1;
++  }
++  if (report_type == HID_REPORT_TYPE_INPUT) {
++    bool neutral = keyboard_transport.neutral_pending || keyboard_queue.recovery ||
++                   keyboard_transport.await_session_drain;
++#ifdef HE36_RGB_EFFECTS
++    neutral |= he36_input_suppressed;
++#endif
++#ifdef HE36_PER_KEY_CALIBRATION
++    neutral |= he36_cal_guided();
++#endif
++    uint8_t boot[KEYBOARD_BOOT_LEN], size;
++    const void *wire = keyboard_wire_report(neutral ? &neutral_keyboard : &kb_report,
++                                             boot, &size);
++    const uint16_t length = M_MIN(reqlen, size);
++    memcpy(buffer, wire, length);
++    return length;
++  }
++#endif
+   return 0;
+ }
+ 
++#if HE36_COMPAT_STAGE >= 2
++bool tud_hid_set_idle_cb(uint8_t instance, uint8_t idle_rate) {
++  if (instance == USB_ITF_KEYBOARD) {
++    keyboard_idle_rate = idle_rate;
++    keyboard_idle_explicit = true;
++  }
++  return true; /* Preserve bundled handling for other HID interfaces. */
++}
++#endif
++
+ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
+                            hid_report_type_t report_type, const uint8_t *buffer,
+                            uint16_t bufsize) {
++#if HE36_COMPAT_STAGE >= 2
++  if (instance == USB_ITF_KEYBOARD && report_id == 0 &&
++      report_type == HID_REPORT_TYPE_OUTPUT && buffer && bufsize == 1 && tud_mounted()) {
++    host_led_state = buffer[0] & 0x1fu;
++    host_led_valid = true;
++  }
++#endif
+   if (instance == USB_ITF_RAW_HID && report_id == 0 &&
+       report_type == HID_REPORT_TYPE_OUTPUT)
+     command_enqueue(buffer, bufsize);
+@@ -236,7 +838,92 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
+ 
+ void tud_hid_report_complete_cb(uint8_t instance, const uint8_t *report,
+                                 uint16_t len) {
++#ifdef HE36_USB_RELIABLE_KEYBOARD
++  if (instance == USB_ITF_KEYBOARD) {
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++    keyboard_queue.rearm_queued = false;
++#endif
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++    const uint32_t callback_at = he36_usb_perf_tick();
++#endif
++    const void *wire = &keyboard_transport.in_flight;
++    unsigned expected_length = sizeof(keyboard_transport.in_flight);
++#if HE36_COMPAT_STAGE >= 1
++    expected_length = keyboard_transport.wire_length;
++    if (expected_length == KEYBOARD_BOOT_LEN)
++      wire = keyboard_transport.boot_wire;
++#endif
++    if (!keyboard_transport.in_flight_valid || !tud_mounted()) {
++      ++keyboard_transport_stats.unexpected;
++      keyboard_transport.completed_valid = false;
++    } else if (len != expected_length) {
++      ++keyboard_transport_stats.bad_length;
++      keyboard_transport.completed_valid = false;
++    } else if (!report ||
++               memcmp(report, wire, len) != 0) {
++      ++keyboard_transport_stats.unexpected;
++      keyboard_transport.completed_valid = false;
++    } else {
++#ifdef HE36_USB_STATUS_PAGES
++      ++keyboard_transport_stats.completed;
++#endif
++#if HE36_COMPAT_STAGE >= 1
++      if (keyboard_transport.wire_generation != keyboard_generation) {
++        keyboard_retire_transfer();
++        return;
++      }
++#endif
++#if HE36_COMPAT_STAGE >= 2
++      keyboard_last_complete_ms = timer_read();
++#endif
++      keyboard_transport.completed = keyboard_transport.in_flight;
++      keyboard_transport.completed_valid = true;
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++      if (keyboard_queue.in_flight_from_queue) {
++        keyboard_queue.head = (keyboard_queue.head + 1u) % KEYBOARD_QUEUE_SIZE;
++        --keyboard_queue.count;
++        keyboard_queue.in_flight_from_queue = false;
++      }
++#endif
++      if (memcmp(&keyboard_transport.completed, &neutral_keyboard, sizeof(neutral_keyboard)) == 0) {
++#ifdef HE36_USB_STATUS_PAGES
++        keyboard_transport_stats.neutral_completed += keyboard_transport.neutral_pending;
++#endif
++        keyboard_transport.neutral_pending = false;
++      }
++#if defined(HE36_USB_PERF_DIAGNOSTICS) || defined(HE36_USB_KEYBOARD_FAST_REARM)
++      const bool queued_successor = keyboard_queue.count && !keyboard_transport.neutral_pending;
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++      he36_usb_perf_completed(callback_at, queued_successor);
++#endif
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++      keyboard_queue.rearm_queued = queued_successor;
++#endif
++#endif
++    }
++    keyboard_retire_transfer();
++    return;
++  }
++  if (!len)
++    return;
++#endif
+   if (instance == USB_ITF_HID)
+     // Start from the next report ID
+     hid_send_hid_report(report[0] + 1);
+ }
++
++#ifdef HE36_USB_RELIABLE_KEYBOARD
++void tud_hid_report_failed_cb(uint8_t instance, hid_report_type_t report_type,
++                               const uint8_t *report, uint16_t xferred_bytes) {
++  (void)report;
++  (void)xferred_bytes;
++  if (instance != USB_ITF_KEYBOARD || report_type != HID_REPORT_TYPE_INPUT)
++    return;
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++  keyboard_queue.rearm_queued = false;
++#endif
++  ++keyboard_transport_stats.failed;
++  keyboard_transport.completed_valid = false;
++  keyboard_retire_transfer();
++}
++#endif
 diff --git a/src/layout.c b/src/layout.c
-index fc7c1e3..b7adaa3 100644
+index fc7c1e3..5989c0d 100644
 --- a/src/layout.c
 +++ b/src/layout.c
-@@ -28,6 +28,7 @@
+@@ -14,6 +14,9 @@
+  */
+ 
+ #include "layout.h"
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++#include "he36_usb_perf.h"
++#endif
+ 
+ #include "advanced_keys.h"
+ #include "deferred_actions.h"
+@@ -24,10 +27,14 @@
+ #include "lib/bitmap.h"
+ #include "matrix.h"
+ #include "xinput.h"
++#ifdef HE36_PER_KEY_CALIBRATION
++#include "he36_calibration.h"
++#endif
+ 
  // Layer mask. Each bit represents whether a layer is active or not.
  static uint16_t layer_mask;
  static uint8_t default_layer;
@@ -607,7 +2232,7 @@ index fc7c1e3..b7adaa3 100644
  
  /**
   * @brief Get the current layer
-@@ -37,19 +38,22 @@ static uint8_t default_layer;
+@@ -37,19 +44,22 @@ static uint8_t default_layer;
   *
   * @return Current layer
   */
@@ -634,7 +2259,7 @@ index fc7c1e3..b7adaa3 100644
  }
  
  /**
-@@ -93,8 +97,6 @@ static uint8_t layout_get_keycode(uint8_t current_layer, uint8_t key) {
+@@ -93,8 +103,6 @@ static uint8_t layout_get_keycode(uint8_t current_layer, uint8_t key) {
    return CURRENT_PROFILE.keymap[default_layer][key];
  }
  
@@ -643,72 +2268,218 @@ index fc7c1e3..b7adaa3 100644
  // Whether the key is disabled by `SP_KEY_LOCK`
  static bitmap_t key_disabled[] = MAKE_BITMAP(NUM_KEYS);
  
-@@ -104,6 +106,11 @@ static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
+@@ -104,13 +112,37 @@ static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
  // we need to remember the keycodes we pressed to release them correctly.
  static uint8_t active_keycodes[NUM_KEYS];
  
-+#ifdef HE36_LIBHMK
-+// Normalized travel on the matrix's 0..255 scale.
-+enum { PROFILE_CYCLE_RELEASE_DISTANCE = 8 };
++/* Keep held switches disarmed across profile changes until they return to
++ * rest, even if the incoming profile changes their actuation threshold. */
++enum { INPUT_REARM_DISTANCE = 8 };
++static bitmap_t wait_for_rest[] = MAKE_BITMAP(NUM_KEYS);
++static uint8_t owner_keycodes[LAYOUT_INPUT_OWNER_COUNT];
++static bool input_fault;
++#ifdef HE36_PER_KEY_CALIBRATION
++static unsigned virtual_outputs;
++
++bool layout_calibration_key_owned(unsigned key) {
++  return owner_keycodes[key] != KC_NO || virtual_outputs != 0;
++}
 +#endif
++static bool gamepad_was_enabled;
++static uint8_t requested_profile = UINT8_MAX;
++
++static void layout_request_profile(uint8_t profile) {
++  if (profile < NUM_PROFILES)
++    requested_profile = profile == eeconfig->current_profile ? UINT8_MAX : profile;
++}
 +
  // Store the indices of the advanced keys bind to each key. If no advanced key
  // is bind to a key, the index is 0. Otherwise, the index is added by 1.
  static uint8_t advanced_key_indices[NUM_LAYERS][NUM_KEYS];
-@@ -140,6 +147,15 @@ void layout_task(void) {
+ // Same as `active_keycodes` but for advanced keys
+ static uint8_t active_advanced_keys[NUM_KEYS];
+ 
+-void layout_init(void) { layout_load_advanced_keys(); }
++void layout_init(void) {
++  gamepad_was_enabled = eeconfig->options.xinput_enabled;
++  layout_load_advanced_keys();
++}
+ 
+ void layout_load_advanced_keys(void) {
+   advanced_key_init();
+@@ -134,41 +166,75 @@ void layout_task(void) {
+   static advanced_key_event_t ak_event = {0};
+   static uint32_t last_ak_tick = 0;
+ 
++#ifdef HE36_PER_KEY_CALIBRATION
++  static bool calibrating;
++  const bool guided = he36_cal_guided();
++  if (guided != calibrating) {
++    layout_release_inputs();
++    calibrating = guided;
++  }
++  if (guided) {
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++    he36_usb_perf_layout_done();
++#endif
++    hid_send_reports();
++    return;
++  }
++#endif
++  if (input_fault) {
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++    he36_usb_perf_layout_done();
++#endif
++    hid_send_reports();
++    return;
++  }
++
+   const uint8_t current_layer = layout_get_current_layer();
++  const bool gamepad_enabled = eeconfig->options.xinput_enabled;
++  const bool gamepad_layer = gamepad_enabled && current_layer == 0;
++  /* Requested profile changes apply after this pass. */
++  const eeconfig_profile_t *const profile = &CURRENT_PROFILE;
++  if (gamepad_enabled != gamepad_was_enabled) {
++    xinput_clear_input();
++    gamepad_was_enabled = gamepad_enabled;
++  }
++  if (gamepad_enabled)
++    xinput_begin_scan();
+   bool has_non_tap_hold_press = false;
+ 
    for (uint32_t i = 0; i < NUM_KEYS; i++) {
      const key_state_t *k = &key_matrix[i];
-     const bool last_key_press = bitmap_get(key_press_states, i);
-+    const bool release_event = last_key_press && !k->is_pressed;
-+
-+#ifdef HE36_LIBHMK
-+    // A new profile can report a release while the switch is still moving
-+    // down. Keep the original binding until the switch returns near rest.
-+    if (last_key_press && active_keycodes[i] == SP_PROFILE_NEXT &&
-+        (k->is_pressed || k->distance > PROFILE_CYCLE_RELEASE_DISTANCE))
-+      continue;
-+#endif
- 
-     if ((current_layer == 0) & eeconfig->options.xinput_enabled) {
-       // XInput key only applies to layer 0. We process it first since the
-@@ -147,19 +163,19 @@ void layout_task(void) {
-       if (CURRENT_PROFILE.gamepad_buttons[i] != GP_BUTTON_NONE) {
-         xinput_process(i);
+-    const bool last_key_press = bitmap_get(key_press_states, i);
+-
+-    if ((current_layer == 0) & eeconfig->options.xinput_enabled) {
+-      // XInput key only applies to layer 0. We process it first since the
+-      // subsequent key processing may be skipped due to the gamepad options.
+-      if (CURRENT_PROFILE.gamepad_buttons[i] != GP_BUTTON_NONE) {
+-        xinput_process(i);
++    if (bitmap_get(wait_for_rest, i)) {
++      if (k->is_pressed || k->distance > INPUT_REARM_DISTANCE)
++        continue;
++      bitmap_set(wait_for_rest, i, false);
++    }
  
 -        if (CURRENT_PROFILE.gamepad_options.gamepad_override)
-+        if (CURRENT_PROFILE.gamepad_options.gamepad_override && !release_event)
-           // If the key is mapped to a gamepad button, and the gamepad override
-           // is enabled, we skip the key processing.
-           continue;
-       }
+-          // If the key is mapped to a gamepad button, and the gamepad override
+-          // is enabled, we skip the key processing.
+-          continue;
+-      }
++    const bool last_key_press = bitmap_get(key_press_states, i);
++    const bool release_event = last_key_press && !k->is_pressed;
++    if (gamepad_enabled)
++      xinput_process(i, gamepad_layer);
  
 -      if (!CURRENT_PROFILE.gamepad_options.keyboard_enabled)
-+      if (!CURRENT_PROFILE.gamepad_options.keyboard_enabled && !release_event)
-         // If the keyboard is disabled for this profile, we skip the key
-         // processing.
+-        // If the keyboard is disabled for this profile, we skip the key
+-        // processing.
++    /* Track even a suppressed press so changing layer or options cannot
++     * turn an already-held switch into a new keyboard press. */
++    bitmap_set(key_press_states, i, k->is_pressed);
++    if (!last_key_press && k->is_pressed) {
++      if (gamepad_layer &&
++          ((!profile->gamepad_options.keyboard_enabled) ||
++           (profile->gamepad_options.gamepad_override &&
++            profile->gamepad_buttons[i] != GP_BUTTON_NONE)))
++        continue;
++      if (current_layer == 0 && bitmap_get(key_disabled, i))
          continue;
      }
  
 -    if ((current_layer == 0) & bitmap_get(key_disabled, i))
-+    if (current_layer == 0 && bitmap_get(key_disabled, i) && !release_event)
-       // Only keys in layer 0 can be disabled.
-       continue;
+-      // Only keys in layer 0 can be disabled.
+-      continue;
+-
+     if (k->is_pressed & !last_key_press) {
+       // Key press event
+       const uint8_t keycode = layout_get_keycode(current_layer, i);
+       const uint8_t ak_index = advanced_key_indices[current_layer][i];
  
-@@ -231,10 +247,9 @@ void layout_task(void) {
+       if (ak_index) {
++        active_keycodes[i] = keycode;
+         active_advanced_keys[i] = ak_index;
+         ak_event = (advanced_key_event_t){
+             .type = AK_EVENT_TYPE_PRESS,
+@@ -182,13 +248,17 @@ void layout_task(void) {
+              AK_TYPE_TAP_HOLD);
+       } else {
+         active_keycodes[i] = keycode;
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++        he36_usb_perf_layout_edge(i, true);
++#endif
+         layout_register(i, keycode);
+         has_non_tap_hold_press |= (keycode != KC_NO);
+       }
+-    } else if (!k->is_pressed & last_key_press) {
++    } else if (release_event) {
+       // Key release event
+       const uint8_t keycode = active_keycodes[i];
+       const uint8_t ak_index = active_advanced_keys[i];
++      active_keycodes[i] = KC_NO;
+ 
+       if (ak_index) {
+         active_advanced_keys[i] = 0;
+@@ -200,7 +270,9 @@ void layout_task(void) {
+         };
+         advanced_key_process(&ak_event);
+       } else {
+-        active_keycodes[i] = KC_NO;
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++        he36_usb_perf_layout_edge(i, false);
++#endif
+         layout_unregister(i, keycode);
+       }
+     } else if (k->is_pressed) {
+@@ -218,12 +290,12 @@ void layout_task(void) {
+         advanced_key_process(&ak_event);
+       }
+     }
+-
+-    // Finally, update the key state
+-    bitmap_set(key_press_states, i, k->is_pressed);
++    if (requested_profile != UINT8_MAX)
++      break;
+   }
+ 
+-  if (has_non_tap_hold_press || timer_elapsed(last_ak_tick) > 0) {
++  if (requested_profile == UINT8_MAX &&
++      (has_non_tap_hold_press || timer_elapsed(last_ak_tick) > 0)) {
+     // We only need to tick the advanced keys every 1ms, or when there is a
+     // non-Tap-Hold key press event since these are the only cases that
+     // the advanced keys might perform an action.
+@@ -231,13 +303,24 @@ void layout_task(void) {
      last_ak_tick = timer_read();
    }
  
 -  if (should_send_reports) {
--    hid_send_reports();
--    should_send_reports = false;
--  }
 +  /* The HID port is non-blocking. Call on every pass so reports skipped while
 +   * an endpoint is busy are retried after analog_task() polls USB again. */
-+  hid_send_reports();
++  if (requested_profile == UINT8_MAX) {
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++    hid_keyboard_commit();
++#endif
++    hid_send_reports();
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++    he36_usb_perf_layout_done();
++#endif
++    deferred_action_process();
++  }
++  if (requested_profile != UINT8_MAX) {
++    const uint8_t profile = requested_profile;
++    requested_profile = UINT8_MAX;
++    (void)layout_set_profile(profile);
+     hid_send_reports();
+-    should_send_reports = false;
+   }
+-
+-  // Process deferred actions for the next matrix scan
+-  deferred_action_process();
+ }
  
-   // Process deferred actions for the next matrix scan
-   deferred_action_process();
-@@ -250,7 +265,7 @@ void layout_task(void) {
+ /**
+@@ -250,11 +333,14 @@ void layout_task(void) {
   *
   * @return true if successful, false otherwise
   */
@@ -717,42 +2488,170 @@ index fc7c1e3..b7adaa3 100644
    if (profile >= NUM_PROFILES)
      return false;
  
-@@ -268,9 +283,11 @@ void layout_register(uint8_t key, uint8_t keycode) {
-     return;
- 
-   switch (keycode) {
-+#ifdef HE36_LIBHMK
-+  case HE36_MOUSE_MOTION_RANGE:
-+#endif
-   case HID_KEYCODE_RANGE:
-     hid_keycode_add(keycode);
--    should_send_reports = true;
-     break;
- 
-   case MOMENTARY_LAYER_RANGE:
-@@ -308,13 +325,16 @@ void layout_register(uint8_t key, uint8_t keycode) {
+-  advanced_key_clear();
++  if (profile == eeconfig->current_profile)
++    return true;
++
++  layout_release_inputs();
+   bool status = EECONFIG_WRITE(current_profile, &profile);
+   if (status && profile != 0)
+     status = EECONFIG_WRITE(last_non_default_profile, &profile);
+@@ -263,22 +349,90 @@ static bool layout_set_profile(uint8_t profile) {
+   return status;
  }
  
- void layout_unregister(uint8_t key, uint8_t keycode) {
-+  (void)key;
-   if (keycode == KC_NO)
++void layout_release_advanced_inputs(void) {
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++  hid_keyboard_queue_barrier();
++#endif
++  deferred_action_init();
++  for (uint16_t owner = NUM_KEYS; owner < LAYOUT_INPUT_OWNER_COUNT; ++owner)
++    layout_unregister_owned(owner, owner_keycodes[owner]);
++  for (unsigned key = 0; key < NUM_KEYS; ++key) {
++    if (active_advanced_keys[key]) {
++      active_advanced_keys[key] = 0;
++      active_keycodes[key] = KC_NO;
++    }
++    matrix_disable_rapid_trigger(key, false);
++  }
++}
++
++void layout_release_inputs(void) {
++  advanced_key_clear();
++  for (unsigned key = 0; key < NUM_KEYS; ++key) {
++    layout_unregister_owned(key, owner_keycodes[key]);
++    bitmap_set(wait_for_rest, key, key_matrix[key].is_pressed ||
++                                     bitmap_get(key_press_states, key) ||
++                                     key_matrix[key].distance > INPUT_REARM_DISTANCE);
++  }
++  memset(key_press_states, 0, sizeof(key_press_states));
++  memset(active_keycodes, 0, sizeof(active_keycodes));
++  layer_mask = 0;
++  default_layer = 0;
++  requested_profile = UINT8_MAX;
++  xinput_clear_input();
++}
++
++#ifdef HE36_USB_REMOTE_WAKEUP
++bool layout_key_waiting_for_rest(unsigned key) {
++  return input_fault || bitmap_get(wait_for_rest, key);
++}
++#endif
++
++void layout_input_fault(void) {
++  if (!input_fault) {
++    input_fault = true;
++    layout_release_inputs();
++  }
++}
++
+ void layout_register(uint8_t key, uint8_t keycode) {
+-  if (keycode == KC_NO)
++  if (key < NUM_KEYS)
++    layout_register_owned(key, key, keycode);
++}
++
++void layout_unregister(uint8_t key, uint8_t keycode) {
++  if (key < NUM_KEYS)
++    layout_unregister_owned(key, keycode);
++}
++
++void layout_register_owned(uint16_t owner, uint8_t key, uint8_t keycode) {
++  if (input_fault || owner >= LAYOUT_INPUT_OWNER_COUNT || key >= NUM_KEYS ||
++      keycode == KC_NO || owner_keycodes[owner] == keycode)
      return;
  
++  /* Replacing a slot releases only that slot's previous action. */
++  layout_unregister_owned(owner, owner_keycodes[owner]);
    switch (keycode) {
 +#ifdef HE36_LIBHMK
 +  case HE36_MOUSE_MOTION_RANGE:
 +#endif
    case HID_KEYCODE_RANGE:
-     hid_keycode_remove(keycode);
++    owner_keycodes[owner] = keycode;
+     hid_keycode_add(keycode);
 -    should_send_reports = true;
++#ifdef HE36_PER_KEY_CALIBRATION
++    virtual_outputs += owner >= NUM_KEYS;
++#endif
      break;
  
    case MOMENTARY_LAYER_RANGE:
++    owner_keycodes[owner] = keycode;
+     layout_layer_on(MO_GET_LAYER(keycode));
++#ifdef HE36_PER_KEY_CALIBRATION
++    virtual_outputs += owner >= NUM_KEYS;
++#endif
+     break;
+ 
+   case PROFILE_RANGE:
+-    layout_set_profile(PF_GET_PROFILE(keycode));
++    layout_request_profile(PF_GET_PROFILE(keycode));
+     break;
+ 
+   case SP_KEY_LOCK:
+@@ -289,14 +443,19 @@ void layout_register(uint8_t key, uint8_t keycode) {
+     layout_layer_lock();
+     break;
+ 
+-  case SP_PROFILE_SWAP:
+-    layout_set_profile(
+-        eeconfig->current_profile ? 0 : eeconfig->last_non_default_profile);
++  case SP_PROFILE_SWAP: {
++    const uint8_t profile = requested_profile == UINT8_MAX
++        ? eeconfig->current_profile : requested_profile;
++    layout_request_profile(profile ? 0 : eeconfig->last_non_default_profile);
+     break;
++  }
+ 
+-  case SP_PROFILE_NEXT:
+-    layout_set_profile((eeconfig->current_profile + 1) % NUM_PROFILES);
++  case SP_PROFILE_NEXT: {
++    const uint8_t profile = requested_profile == UINT8_MAX
++        ? eeconfig->current_profile : requested_profile;
++    layout_request_profile((profile + 1) % NUM_PROFILES);
+     break;
++  }
+ 
+   case SP_BOOT:
+     board_enter_bootloader();
+@@ -307,21 +466,17 @@ void layout_register(uint8_t key, uint8_t keycode) {
+   }
+ }
+ 
+-void layout_unregister(uint8_t key, uint8_t keycode) {
+-  if (keycode == KC_NO)
++void layout_unregister_owned(uint16_t owner, uint8_t keycode) {
++  if (owner >= LAYOUT_INPUT_OWNER_COUNT || keycode == KC_NO ||
++      owner_keycodes[owner] != keycode)
+     return;
+ 
+-  switch (keycode) {
+-  case HID_KEYCODE_RANGE:
+-    hid_keycode_remove(keycode);
+-    should_send_reports = true;
+-    break;
+-
+-  case MOMENTARY_LAYER_RANGE:
++  owner_keycodes[owner] = KC_NO;
++#ifdef HE36_PER_KEY_CALIBRATION
++  virtual_outputs -= owner >= NUM_KEYS;
++#endif
++  if (keycode >= SP_MO_MIN && keycode <= SP_MO_MAX)
+     layout_layer_off(MO_GET_LAYER(keycode));
+-    break;
+-
+-  default:
+-    break;
+-  }
++  else
++    hid_keycode_remove(keycode);
+ }
 diff --git a/src/main.c b/src/main.c
-index 16c07ba..8c5e7a9 100644
+index 16c07ba..5a4c1e4 100644
 --- a/src/main.c
 +++ b/src/main.c
-@@ -26,6 +26,14 @@
+@@ -26,6 +26,19 @@
  #include "wear_leveling.h"
  #include "xinput.h"
  
@@ -762,12 +2661,17 @@ index 16c07ba..8c5e7a9 100644
 +
 +#ifdef HE36_FOUNDATION_APP
 +#include "he36_analog.h"
++#ifdef HE36_ADC_INTERLEAVED_POLLING
++#define HE36_SCAN_INTERLEAVE() he36_analog_scan()
++#else
++#define HE36_SCAN_INTERLEAVE() ((void)0)
++#endif
 +#endif
 +
  int main(void) {
    // Initialize the hardware
    board_init();
-@@ -50,13 +58,30 @@ int main(void) {
+@@ -50,13 +63,51 @@ int main(void) {
    tud_init(BOARD_TUD_RHPORT);
  
    while (1) {
@@ -776,16 +2680,37 @@ index 16c07ba..8c5e7a9 100644
 +    // A completed IN transfer can then free the keyboard endpoint this pass.
 +    he36_usbhs_poll();
 +#endif
++#ifdef HE36_FOUNDATION_APP
++    HE36_SCAN_INTERLEAVE();
++#endif
      tud_task();
++#ifdef HE36_USB_KEYBOARD_FAST_REARM
++    hid_keyboard_rearm_queued();
++#endif
++#ifdef HE36_FOUNDATION_APP
++    HE36_SCAN_INTERLEAVE();
++#endif
  
 +#ifndef HE36_USB_KEYBOARD_PRIORITY
      command_task();
 +#endif
      analog_task();
++#ifdef HE36_FOUNDATION_APP
++    HE36_SCAN_INTERLEAVE();
++#endif
 +#ifndef HE36_RGB_EFFECTS
      matrix_scan();
++#ifdef HE36_FOUNDATION_APP
++    HE36_SCAN_INTERLEAVE();
++#endif
++#endif
++#ifdef HE36_USB_KEYBOARD_EARLY_DISPATCH
++    hid_keyboard_dispatch_early();
 +#endif
      layout_task();
++#ifdef HE36_FOUNDATION_APP
++    HE36_SCAN_INTERLEAVE();
++#endif
      xinput_task();
 +#ifdef HE36_FOUNDATION_APP
 +    // Sample the DMA boundary again before any configurator work.
@@ -799,11 +2724,49 @@ index 16c07ba..8c5e7a9 100644
  
    return 0;
 diff --git a/src/matrix.c b/src/matrix.c
-index 6d4d823..3371f1d 100644
+index 6d4d823..269466a 100644
 --- a/src/matrix.c
 +++ b/src/matrix.c
-@@ -37,13 +37,27 @@ matrix_analog_read(uint8_t key) {
+@@ -14,11 +14,34 @@
+  */
  
+ #include "matrix.h"
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++#include "he36_usb_perf.h"
++#endif
+ 
+ #include "distance.h"
+ #include "eeconfig.h"
+ #include "hardware/hardware.h"
+ #include "lib/bitmap.h"
++#ifdef HE36_USB_REMOTE_WAKEUP
++#include "he36_usb_session.h"
++#include "layout.h"
++#endif
++#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
++#include "he36_led_config.h"
++
++static void note_lighting_edge(unsigned key, bool was_pressed, uint8_t previous_distance)
++{
++  const uint8_t distance = key_matrix[key].distance;
++  const bool pressed = key_matrix[key].is_pressed;
++  if (pressed != was_pressed ||
++      (previous_distance < HE36_LIGHTING_MOTION_ON && distance >= HE36_LIGHTING_MOTION_ON) ||
++      (previous_distance > HE36_LIGHTING_MOTION_OFF && distance <= HE36_LIGHTING_MOTION_OFF))
++    he36_lighting_physical_edge(key, pressed, distance);
++}
++#endif
++#ifdef HE36_PER_KEY_CALIBRATION
++#include "he36_calibration.h"
++#endif
+ 
+ // Exponential moving average (EMA) filter
+ #define EMA(x, y)                                                              \
+@@ -35,15 +58,32 @@ matrix_analog_read(uint8_t key) {
+ #endif
+ }
+ 
++#ifndef HE36_PER_KEY_CALIBRATION
  __attribute__((always_inline)) static inline uint16_t
  matrix_bottom_out_value(uint8_t key, uint16_t rest_value) {
 -  return M_MIN(rest_value +
@@ -820,12 +2783,14 @@ index 6d4d823..3371f1d 100644
 +  return M_MIN(rest_value + span, ADC_MAX_VALUE);
  }
  
++#endif
++
  key_state_t key_matrix[NUM_KEYS];
 +#ifdef HE36_RGB_EFFECTS
 +static bool matrix_live;
 +#endif
 +
-+#ifdef HE36_FOUNDATION_APP
++#if defined(HE36_FOUNDATION_APP) && !defined(HE36_PER_KEY_CALIBRATION)
 +void matrix_apply_calibration_threshold(uint8_t key) {
 +  key_matrix[key].adc_bottom_out_value =
 +      matrix_bottom_out_value(key, key_matrix[key].adc_rest_value);
@@ -834,10 +2799,26 @@ index 6d4d823..3371f1d 100644
  
  // Bitmap for tracking which keys have Rapid Trigger disabled
  static bitmap_t rapid_trigger_disabled[] = MAKE_BITMAP(NUM_KEYS);
-@@ -51,8 +65,18 @@ static bitmap_t rapid_trigger_disabled[] = MAKE_BITMAP(NUM_KEYS);
+@@ -51,8 +91,34 @@ static bitmap_t rapid_trigger_disabled[] = MAKE_BITMAP(NUM_KEYS);
  void matrix_init(void) { matrix_recalibrate(false); }
  
  void matrix_recalibrate(bool reset_bottom_out_threshold) {
++#ifdef HE36_PER_KEY_CALIBRATION
++  if (reset_bottom_out_threshold) {
++    (void)he36_cal_start(NUM_KEYS);
++    return;
++  }
++#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
++  he36_lighting_clear_held();
++#endif
++  for (unsigned key = 0; key < NUM_KEYS; ++key) {
++    const he36_cal_record_t record = he36_cal_record(key);
++    key_matrix[key] = (key_state_t){.adc_filtered = record.rest,
++                                  .adc_rest_value = record.rest,
++                                  .adc_bottom_out_value = record.bottom};
++  }
++  matrix_live = true;
++#else
 +#ifdef HE36_RGB_EFFECTS
 +  matrix_live = false;
 +#endif
@@ -853,12 +2834,13 @@ index 6d4d823..3371f1d 100644
      EECONFIG_WRITE(bottom_out_threshold, bottom_out_threshold);
    }
  
-@@ -92,17 +116,25 @@ void matrix_recalibrate(bool reset_bottom_out_threshold) {
+@@ -92,17 +158,57 @@ void matrix_recalibrate(bool reset_bottom_out_threshold) {
            matrix_bottom_out_value(i, key_matrix[i].adc_rest_value);
      }
    }
 +#ifdef HE36_RGB_EFFECTS
 +  matrix_live = true;
++#endif
 +#endif
  }
  
@@ -866,11 +2848,42 @@ index 6d4d823..3371f1d 100644
 -  for (uint32_t i = 0; i < NUM_KEYS; i++) {
 +static void matrix_scan_range(unsigned first, unsigned end) {
 +  const eeconfig_profile_t *profile = &CURRENT_PROFILE;
++#ifdef HE36_USB_REMOTE_WAKEUP
++  const bool wake_tracking = he36_usb_wake_tracking();
++#endif
 +  for (unsigned i = first; i < end; i++) {
++    const actuation_t *actuation = &profile->actuation_map[i];
++#if defined(HE36_USB_REMOTE_WAKEUP) || (defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4)
++    const bool was_pressed = key_matrix[i].is_pressed;
++#endif
++#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
++    const uint8_t previous_distance = key_matrix[i].distance;
++#endif
++#ifdef HE36_PER_KEY_CALIBRATION
++    const uint16_t logical = matrix_analog_read(i);
++    const uint16_t new_adc_filtered = logical <= 1u || logical >= ADC_MAX_VALUE - 1u
++        ? key_matrix[i].adc_filtered : EMA(logical, key_matrix[i].adc_filtered);
++    const bool armed = he36_cal_sample(i, ADC_MAX_VALUE - logical, logical, new_adc_filtered,
++                                      key_matrix[i].is_pressed ||
++                                      key_matrix[i].key_dir != KEY_DIR_INACTIVE);
++    const he36_cal_record_t record = he36_cal_record(i);
++    key_matrix[i].adc_filtered = new_adc_filtered;
++    key_matrix[i].adc_rest_value = record.rest;
++    key_matrix[i].adc_bottom_out_value = record.bottom;
++    key_matrix[i].distance = armed ? he36_cal_distance(i, new_adc_filtered) : 0u;
++    if (!armed) {
++      key_matrix[i].key_dir = KEY_DIR_INACTIVE;
++      key_matrix[i].is_pressed = false;
++      key_matrix[i].extremum = 0;
++#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
++      note_lighting_edge(i, was_pressed, previous_distance);
++#endif
++      continue;
++    }
++#else
      const uint16_t new_adc_filtered =
          EMA(matrix_analog_read(i), key_matrix[i].adc_filtered);
 -    const actuation_t *actuation = &CURRENT_PROFILE.actuation_map[i];
-+    const actuation_t *actuation = &profile->actuation_map[i];
  
      key_matrix[i].adc_filtered = new_adc_filtered;
  
@@ -883,11 +2896,40 @@ index 6d4d823..3371f1d 100644
          key_matrix[i].adc_bottom_out_value + MATRIX_CALIBRATION_EPSILON)
        // Only update the bottom-out value if the new value is larger and the
        // difference is at least the calibration epsilon.
-@@ -172,6 +204,15 @@ void matrix_scan(void) {
+@@ -111,6 +217,7 @@ void matrix_scan(void) {
+     key_matrix[i].distance =
+         adc_to_distance(new_adc_filtered, key_matrix[i].adc_rest_value,
+                         key_matrix[i].adc_bottom_out_value);
++#endif
+ 
+     if (bitmap_get(rapid_trigger_disabled, i) | (actuation->rt_down == 0)) {
+       key_matrix[i].key_dir = KEY_DIR_INACTIVE;
+@@ -169,9 +276,36 @@ void matrix_scan(void) {
+         break;
+       }
+     }
++#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
++    note_lighting_edge(i, was_pressed, previous_distance);
++#endif
++#ifdef HE36_USB_PERF_DIAGNOSTICS
++    if (key_matrix[i].is_pressed != was_pressed && logical > 1u && logical < ADC_MAX_VALUE - 1u)
++      he36_usb_perf_physical_edge(i, key_matrix[i].is_pressed);
++#endif
++#ifdef HE36_USB_REMOTE_WAKEUP
++    if (wake_tracking && logical > 1u && logical < ADC_MAX_VALUE - 1u) {
++      const bool press_edge = !was_pressed && key_matrix[i].is_pressed;
++      if (!key_matrix[i].is_pressed || (press_edge && !layout_key_waiting_for_rest(i)))
++        he36_usb_wake_sample(i, press_edge, key_matrix[i].distance);
++    }
++#endif
    }
  }
  
-+void matrix_scan(void) { matrix_scan_range(0, NUM_KEYS); }
++void matrix_scan(void) {
++#ifndef HE36_PER_KEY_CALIBRATION
++  matrix_scan_range(0, NUM_KEYS);
++#endif
++}
 +
 +#ifdef HE36_RGB_EFFECTS
 +void matrix_scan_bank(unsigned first, unsigned count) {
@@ -1022,7 +3064,7 @@ index d957daf..09f41ee 100644
  
    return desc_other_speed_config;
 diff --git a/src/xinput.c b/src/xinput.c
-index f4420e6..b0e7db8 100644
+index f4420e6..7fbba4c 100644
 --- a/src/xinput.c
 +++ b/src/xinput.c
 @@ -22,6 +22,9 @@
@@ -1035,38 +3077,333 @@ index f4420e6..b0e7db8 100644
  
  /**
   * @brief Convert square joystick coordinates to circular coordinates
-@@ -150,6 +153,10 @@ void xinput_process(uint8_t key) {
+@@ -46,9 +49,8 @@ static uint8_t square_to_circular(uint8_t x, uint8_t y) {
+  *
+  * @return Processed analog value
+  */
+-static uint8_t apply_analog_curve(uint8_t value, bool *is_key_end_deadzone) {
+-  const uint8_t (*curve)[2] = CURRENT_PROFILE.gamepad_options.analog_curve;
+-
++static uint8_t apply_analog_curve(uint8_t value, bool *is_key_end_deadzone,
++                                  const uint8_t curve[4][2]) {
+   *is_key_end_deadzone = (value > curve[3][0]);
+   if (*is_key_end_deadzone)
+     // Key end deadzone
+@@ -105,150 +107,167 @@ static uint8_t endpoint_out;
+ // We track key press states independently of the layout module in case
+ // layout processing is disabled for some keys.
+ static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
++static uint8_t active_buttons[NUM_KEYS];
++static const uint8_t *scan_buttons;
+ // Track maximum analog values for analog buttons
+ // (2 joysticks * 4 directions + 2 triggers)
+-static uint16_t analog_states[10];
++static uint8_t analog_states[10];
++static uint8_t cached_analog[10];
++static uint8_t cached_curve[4][2];
++static uint8_t cached_profile;
++static bool cached_square, cached_snappy, analog_cache_valid;
+ 
+ // Access analog states using the button index
+ #define ANALOG_STATE(button) analog_states[(button) - GP_BUTTON_LS_UP]
+ 
+ static xinput_report_t report = {.report_size = sizeof(xinput_report_t)};
+ 
+-void xinput_init(void) {}
+-
+-void xinput_process(uint8_t key) {
+-  const key_state_t *k = &key_matrix[key];
+-  const uint8_t keycode = CURRENT_PROFILE.gamepad_buttons[key];
+-
+-  if (keycode == GP_BUTTON_NONE)
+-    return;
++static xinput_report_t last_report;
++/* The USBHS DCD retains the submitted buffer until DMA completes. */
++CFG_TUSB_MEM_ALIGN static xinput_report_t transfer_report;
++static bool report_sent;
+ 
+-  switch (keycode) {
+-  case GP_BUTTON_A ... GP_BUTTON_RB: {
+-    const bool last_key_press = bitmap_get(key_press_states, key);
++void xinput_begin_scan(void) {
++  scan_buttons = CURRENT_PROFILE.gamepad_buttons;
++  report.buttons = 0;
++  memset(analog_states, 0, sizeof(analog_states));
++}
+ 
+-    if (k->is_pressed & !last_key_press)
+-      // Key press event
+-      report.buttons |= keycode_to_bm[keycode];
+-    else if (!k->is_pressed & last_key_press)
+-      // Key release event
+-      report.buttons &= ~keycode_to_bm[keycode];
++void xinput_clear_input(void) {
++  memset(active_buttons, 0, sizeof(active_buttons));
++  for (unsigned key = 0; key < NUM_KEYS; ++key)
++    bitmap_set(key_press_states, key, key_matrix[key].is_pressed);
++  report = (xinput_report_t){.report_size = sizeof(report)};
++  analog_cache_valid = false;
++  xinput_begin_scan();
++}
+ 
+-    // Finally, update the key state
+-    bitmap_set(key_press_states, key, k->is_pressed);
+-    break;
+-  }
+-  case GP_BUTTON_LS_UP ... GP_BUTTON_RT: {
+-    // Update the maximum analog value for the analog button
+-    ANALOG_STATE(keycode) = M_MAX(ANALOG_STATE(keycode), k->distance);
+-    break;
+-  }
+-  default: {
+-    break;
+-  }
+-  }
++void xinput_init(void) {
++  analog_cache_valid = false;
++  report_sent = false;
  }
  
- void xinput_task(void) {
-+#ifdef HE36_RGB_EFFECTS
+-void xinput_task(void) {
+-  static xinput_report_t last_report = {.report_size = sizeof(xinput_report_t)};
+-
+-  bool is_key_end_deadzone = false;
+-  // Update trigger states in the report
+-  report.lz =
+-      apply_analog_curve(ANALOG_STATE(GP_BUTTON_LT), &is_key_end_deadzone);
+-  report.rz =
+-      apply_analog_curve(ANALOG_STATE(GP_BUTTON_RT), &is_key_end_deadzone);
+-
+-  // lx, ly, rx, ry
+-  uint16_t joystick_states[4] = {0};
+-
+-  // Combine joystick axes based on the configuration
+-  for (uint32_t i = 0; i < 4; i++) {
+-    const uint8_t neg_axis = joystick_axes[i][0];
+-    const uint8_t pos_axis = joystick_axes[i][1];
+-
+-    if (CURRENT_PROFILE.gamepad_options.snappy_joystick)
+-      // For snappy joystick, we use the maximum value of opposite axes.
+-      joystick_states[i] =
+-          M_MAX(ANALOG_STATE(neg_axis), ANALOG_STATE(pos_axis));
+-    else
+-      // Otherwise, we combine the opposite axes.
+-      joystick_states[i] =
+-          abs((int16_t)ANALOG_STATE(pos_axis) - ANALOG_STATE(neg_axis));
++void xinput_process(uint8_t key, bool gamepad_layer) {
++  const key_state_t *k = &key_matrix[key];
++  const uint8_t mapped = scan_buttons[key];
++  const bool was_pressed = bitmap_get(key_press_states, key);
++  const bool pressed = k->is_pressed;
++
++  if (!pressed) {
++    if (active_buttons[key] != GP_BUTTON_NONE)
++      active_buttons[key] = GP_BUTTON_NONE;
++  } else if (gamepad_layer && !was_pressed &&
++             mapped >= GP_BUTTON_A && mapped <= GP_BUTTON_RB) {
++    /* A digital owner keeps its press-time button across layer changes. */
++    active_buttons[key] = mapped;
+   }
++  if (pressed != was_pressed)
++    bitmap_set(key_press_states, key, pressed);
+ 
+-  // Apply the analog curve to joystick states
+-  for (uint32_t i = 0; i < 2; i++) {
+-    uint16_t *state = &joystick_states[i * 2];
++  /* Recompute the logical buttons as an OR over all physical owners. */
++  report.buttons |= keycode_to_bm[active_buttons[key]];
+ 
+-    uint32_t x = state[0], y = state[1];
+-    const uint32_t magnitude = usqrt32(x * x + y * y);
+-    if (magnitude == 0)
+-      // If magnitude is zero, skip analog curve processing
+-      continue;
++  if (gamepad_layer && mapped >= GP_BUTTON_LS_UP && mapped <= GP_BUTTON_RT)
++    ANALOG_STATE(mapped) = M_MAX(ANALOG_STATE(mapped), k->distance);
++}
+ 
+-    // Calculate the maximum magnitude for the joystick vector
++static unsigned axis_magnitude(uint8_t neg, uint8_t pos, bool snappy) {
++  return snappy ? M_MAX(neg, pos) : (unsigned)abs((int)pos - neg);
++}
++
++static void prepare_stick(unsigned stick, const gamepad_options_t *options) {
++  const unsigned i = stick * 2;
++  const uint8_t nx = ANALOG_STATE(joystick_axes[i][0]);
++  const uint8_t px = ANALOG_STATE(joystick_axes[i][1]);
++  const uint8_t ny = ANALOG_STATE(joystick_axes[i + 1][0]);
++  const uint8_t py = ANALOG_STATE(joystick_axes[i + 1][1]);
++  uint32_t x = axis_magnitude(nx, px, options->snappy_joystick);
++  uint32_t y = axis_magnitude(ny, py, options->snappy_joystick);
++  bool end;
++  if (!x || !y) {
++    /* A cardinal vector has maximum magnitude 255. Circular conversion
++     * multiplies its nonzero axis by sqrt(255^2) / 255, exactly one. */
++    if (x)
++      x = apply_analog_curve(x, &end, options->analog_curve);
++    else if (y)
++      y = apply_analog_curve(y, &end, options->analog_curve);
++  } else {
++    const uint32_t magnitude = usqrt32(x * x + y * y);
+     const uint32_t max_x = x > y ? 255 : x * 255 / y;
+     const uint32_t max_y = y > x ? 255 : y * 255 / x;
+     const uint32_t max_magnitude = usqrt32(max_x * max_x + max_y * max_y);
+-    // Apply the analog curve to the joystick magnitude. The magnitude is
+-    // scaled to [0, 255] range.
+-    const uint32_t new_magnitude = apply_analog_curve(
+-        magnitude * 255 / max_magnitude, &is_key_end_deadzone);
+-
+-    if (is_key_end_deadzone) {
+-      // If the joystick is in the key end deadzone, we snap the axes to
+-      // maximum analog value.
+-      x = x == 0 ? 0 : 255;
+-      y = y == 0 ? 0 : 255;
+-    } else {
+-      // Otherwise, scale the joystick states to the new magnitude
+-      // We scale the maximum vector instead of the joystick vector to
+-      // prevent the analog values from exceeding the maximum range due to
+-      // approximation errors.
+-      x = max_x * new_magnitude / 255;
+-      y = max_y * new_magnitude / 255;
++    const uint8_t scaled = magnitude * 255 / max_magnitude;
++    const uint32_t curved = apply_analog_curve(scaled, &end, options->analog_curve);
++    x = end ? 255 : max_x * curved / 255;
++    y = end ? 255 : max_y * curved / 255;
++    if (!options->square_joystick) {
++      const uint32_t circular_x = square_to_circular(x, y);
++      y = square_to_circular(y, x);
++      x = circular_x;
+     }
++  }
++  report.joysticks[i] = px > nx ? (int16_t)(x << 7) : -(int16_t)(x << 7);
++  report.joysticks[i + 1] = py > ny ? (int16_t)(y << 7) : -(int16_t)(y << 7);
++}
+ 
+-    if (!CURRENT_PROFILE.gamepad_options.square_joystick) {
+-      // Convert square joystick coordinates to circular coordinates
+-      state[0] = square_to_circular(x, y);
+-      state[1] = square_to_circular(y, x);
+-    } else {
+-      // Otherwise, use the original values
+-      state[0] = x;
+-      state[1] = y;
+-    }
++static void prepare_analog(void) {
++  const gamepad_options_t *options = &CURRENT_PROFILE.gamepad_options;
++  const bool base_changed = !analog_cache_valid || cached_profile != eeconfig->current_profile ||
++      memcmp(cached_curve, options->analog_curve, sizeof(cached_curve)) != 0;
++  const bool sticks_changed = base_changed || cached_square != options->square_joystick ||
++      cached_snappy != options->snappy_joystick;
++  if (!sticks_changed && memcmp(analog_states, cached_analog, sizeof(analog_states)) == 0)
++    return;
++  bool end;
++  if (base_changed || ANALOG_STATE(GP_BUTTON_LT) != cached_analog[GP_BUTTON_LT - GP_BUTTON_LS_UP])
++    report.lz = apply_analog_curve(ANALOG_STATE(GP_BUTTON_LT), &end, options->analog_curve);
++  if (base_changed || ANALOG_STATE(GP_BUTTON_RT) != cached_analog[GP_BUTTON_RT - GP_BUTTON_LS_UP])
++    report.rz = apply_analog_curve(ANALOG_STATE(GP_BUTTON_RT), &end, options->analog_curve);
++  for (unsigned stick = 0; stick < 2; ++stick) {
++    const unsigned base = stick * 4;
++    if (sticks_changed || memcmp(analog_states + base, cached_analog + base, 4) != 0)
++      prepare_stick(stick, options);
+   }
++  if (base_changed) {
++    memcpy(cached_curve, options->analog_curve, sizeof(cached_curve));
++    cached_profile = eeconfig->current_profile;
++  }
++  memcpy(cached_analog, analog_states, sizeof(cached_analog));
++  cached_square = options->square_joystick;
++  cached_snappy = options->snappy_joystick;
++  analog_cache_valid = true;
++}
+ 
+-  // Update joystick states in the report
+-  for (uint32_t i = 0; i < 4; i++) {
+-    const uint8_t neg_axis = joystick_axes[i][0];
+-    const uint8_t pos_axis = joystick_axes[i][1];
+-    // Scale range from [0, 255] to [0, 32767]
+-    const int16_t joystick_state = joystick_states[i] << 7;
+-
+-    // Assign signed joystick values to the report
+-    if (ANALOG_STATE(pos_axis) > ANALOG_STATE(neg_axis))
+-      // Positive axis
+-      report.joysticks[i] = joystick_state;
+-    else
+-      // Negative axis
+-      report.joysticks[i] = -joystick_state;
++void xinput_task(void) {
 +  if (!endpoint_in)
 +    return;
-+#endif
-   static xinput_report_t last_report = {.report_size = sizeof(xinput_report_t)};
- 
-   bool is_key_end_deadzone = false;
-@@ -237,14 +244,18 @@ void xinput_task(void) {
-       report.joysticks[i] = -joystick_state;
++  if (!tud_ready()) {
++    analog_cache_valid = false;
++    report_sent = false;
++    return;
    }
++  if (usbd_edpt_busy(0, endpoint_in))
++    return;
  
-+  xinput_report_t *out = &report;
-+#ifdef HE36_RGB_EFFECTS
-+  static xinput_report_t neutral = {.report_size = sizeof(xinput_report_t)};
-+  if (he36_input_suppressed) out = &neutral;
-+#endif
-   if (tud_ready() && endpoint_in != 0 && !usbd_edpt_busy(0, endpoint_in) &&
-       // Only send report if it has changed
+-  if (tud_ready() && endpoint_in != 0 && !usbd_edpt_busy(0, endpoint_in) &&
+-      // Only send report if it has changed
 -      memcmp(&report, &last_report, sizeof(xinput_report_t)) != 0) {
 -    usbd_edpt_claim(0, endpoint_in);
 -    usbd_edpt_xfer(0, endpoint_in, (uint8_t *)&report, sizeof(xinput_report_t));
-+      memcmp(out, &last_report, sizeof(*out)) != 0 &&
++  xinput_report_t *out = &report;
++#ifdef HE36_RGB_EFFECTS
++  static xinput_report_t neutral = {.report_size = sizeof(xinput_report_t)};
++  if (he36_input_suppressed) {
++    analog_cache_valid = false;
++    out = &neutral;
++  } else
++#endif
++    prepare_analog();
++
++  if ((!report_sent || memcmp(out, &last_report, sizeof(*out)) != 0) &&
 +      usbd_edpt_claim(0, endpoint_in)) {
-+    if (usbd_edpt_xfer(0, endpoint_in, (uint8_t *)out, sizeof(*out)))
-+      last_report = *out;
++    transfer_report = *out;
++    if (usbd_edpt_xfer(0, endpoint_in, (uint8_t *)&transfer_report, sizeof(transfer_report))) {
++      last_report = transfer_report;
++      report_sent = true;
++    }
      usbd_edpt_release(0, endpoint_in);
 -    // Update the last report to the current one
 -    memcpy(&last_report, &report, sizeof(xinput_report_t));
    }
+-
+-  // Reset analog states for the next scan
+-  memset(analog_states, 0, sizeof(analog_states));
+ }
  
-   // Reset analog states for the next scan
+ //---------------------------------------------------------------------+
+@@ -257,7 +276,13 @@ void xinput_task(void) {
+ 
+ static void xinput_driver_init(void) {}
+ 
+-static void xinput_driver_reset(uint8_t rhport) {}
++static void xinput_driver_reset(uint8_t rhport) {
++  (void)rhport;
++  endpoint_in = 0;
++  endpoint_out = 0;
++  analog_cache_valid = false;
++  report_sent = false;
++}
+ 
+ static uint16_t xinput_driver_open(uint8_t rhport,
+                                    const tusb_desc_interface_t *desc_intf,
+@@ -270,6 +295,8 @@ static uint16_t xinput_driver_open(uint8_t rhport,
+                                   &endpoint_out, &endpoint_in),
+               0);
+ 
++    analog_cache_valid = false;
++    report_sent = false;
+     return XINPUT_DESC_LEN;
+   }
+ 
+@@ -285,6 +312,9 @@ xinput_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
+ static bool xinput_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
+                                   xfer_result_t result,
+                                   uint32_t xferred_bytes) {
++  if (ep_addr == endpoint_in &&
++      (result != XFER_RESULT_SUCCESS || xferred_bytes != sizeof(transfer_report)))
++    report_sent = false;
+   return true;
+ }
+ 

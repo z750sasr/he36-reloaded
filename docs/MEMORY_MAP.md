@@ -23,7 +23,7 @@ capacity: it decides which bytes the CPU fetches and reads on every keystroke.
 | `0x08000040` .. `0x080001AF` | 416 B | `.vector`: 104 slots, 64-byte aligned | verified by build |
 | `0x080001B0` .. | grows | `.fast_text`, `.text`, `.rodata`, `.data` load image | verified by build |
 | ... .. `0x0801DFFF` | 120 KiB total | **fast flash**: the whole latency-critical path | measured |
-| `0x0801E000` .. `0x0801FFFF` | 8 KiB | **reserved** settings / calibration records | our decision |
+| `0x0801E000` .. `0x0801FFFF` | 8 KiB | **reserved** for the optional adaptive calibration journal | our decision |
 | `0x08020000` .. `0x08077FFF` | 352 KiB | **slow flash**: settings, assets, cold code only | measured |
 | `0x08078000` .. `0x0807FFFF` | 32 KiB | unverified tail; nothing is placed there | unknown |
 
@@ -84,6 +84,17 @@ That is roughly 35 ns versus 316 ns per 16-bit data read, and about 1.1 versus
 
 `mcycle` (CSR `0xB00`) reads zero on this core, so all timing uses the machine
 timer through `he36_ticks()`.
+
+### Adaptive calibration
+
+The experimental per-key calibration journal occupies the reserved fast-flash
+window at `0x0801E000`0x0801FFFF`. It contains sixteen pairs of 256-byte
+pages. Foundation application data and its commit page end before it. The
+recovery writer, sparse package, and existing slow-flash settings journal
+have disjoint write spans. See [Adaptive Per-Key Calibration](CALIBRATION.md)
+for serialization, build options and preservation during development
+programming. Existing legacy-store data in the same window protects it from
+calibration writes.
 
 ### Foundation RGB effect partition
 

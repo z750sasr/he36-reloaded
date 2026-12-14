@@ -47,5 +47,6 @@ For an HE36 with Foundation recovery already installed, enter USB Recovery from 
 
 - [Progress journal](docs/PROGRESS.md) for the chronological bench notes
 - [Memory map](docs/MEMORY_MAP.md) for flash, settings, and SRAM placement
+- [Windows HE36 Profile Switcher](tools/profile-switcher/README.md) for process-based automatic profile selection
 - [Writing RGB effects in C](foundation/RGB_EFFECTS.md) for the renderer and presets
 - [Licences and attribution](docs/LICENSES.md) for this tree and its dependencies

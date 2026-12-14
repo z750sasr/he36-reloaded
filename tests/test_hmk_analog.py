@@ -12,6 +12,116 @@ import hmk_analog as analog
 
 
 class AnalogProtocolTests(unittest.TestCase):
+    def test_usb_status_versions_keep_the_legacy_wire_format(self):
+        payload = struct.pack("<14I", *range(14))
+        for version, page, pages in ((1, 2, 3), (2, 7, 8)):
+            response = bytes([0xA8, 0, version, page, pages, 0, 0, 0]) + payload
+            self.assertEqual(analog.decode_usb_status(response, page, version), tuple(range(14)))
+            with self.assertRaises(ValueError):
+                analog.decode_usb_status(response, page - 1, version)
+            with self.assertRaises(ValueError):
+                analog.decode_usb_status(response[:-1], page, version)
+
+    def test_usb_timing_deltas_handle_counter_wrap(self):
+        first = (0xffffffff, 0xfffffff0, 0, 0xffffffff, 5, 0, 2)
+        last = (1, 984, 720, 0, 6, 0, 2)
+        result = analog.usb_timing_delta(first, last, 18_000_000)
+        self.assertEqual(result["samples"], 2)
+        self.assertAlmostEqual(result["mean_us"], 1000 / 36)
+        self.assertEqual(result["max_us_since_boot"], 40)
+        self.assertEqual(list(result["bins"].values()), [1, 1, 0, 0])
+        self.assertIsNone(analog.usb_timing_delta(last, last, 18_000_000)["mean_us"])
+
+    def test_fixed_tuning_and_sensor_rejection_diagnostic_are_wired(self):
+        source = (ROOT / "port/libhmk/analog.c").read_text(encoding="utf-8")
+        self.assertIn("he36_adc_tuning_fixed_diagnostic()", source)
+        self.assertIn("he36_sensor_tuning_valid(tuning.sample_code, tuning.settle_us)", source)
+        self.assertIn(
+            'he36_board_error_handler("analog: invalid ADC tuning; range 0-7/1-500us")',
+            source,
+        )
+        self.assertIn('he36_sensor_init(tuning.sample_code, tuning.settle_us)', source)
+        self.assertIn('"analog: sensor init failed"', source)
+        self.assertIn('"analog: ADC acquisition failed"', source)
+
+    def test_scan_diagnostics_command_is_available_without_counters(self):
+        source = (ROOT / "port/libhmk/analog.c").read_text(encoding="utf-8")
+        header = (ROOT / "port/libhmk/include/he36_analog.h").read_text(encoding="utf-8")
+        commands = (ROOT.parent / "libhmk/src/commands.c").read_text(encoding="utf-8")
+
+        self.assertIn("#ifdef HE36_FOUNDATION_APP\n#ifdef HE36_SCAN_DIAGNOSTICS", source)
+        self.assertIn("response[0] = HE36_COMMAND_SCAN_DIAGNOSTICS;", source)
+        self.assertIn("response[1] = 1u;", source)
+        for expression in (
+            "response[2] = he36_sensor_active_sample_code();",
+            "memcpy(response + 3u, &settle_us, sizeof(settle_us));",
+            "memcpy(response + 5u, &adc_hz, sizeof(adc_hz));",
+            "memcpy(response + 9u, &tick_hz, sizeof(tick_hz));",
+            "memcpy(response + 13u, &g_he36_scan_perf, sizeof(g_he36_scan_perf));",
+            "response[61] = he36_sensor_processing_available() ? 0u : 1u;",
+            "response[62] = 1u;",
+            "response[63] = 1u;",
+        ):
+            self.assertIn(expression, source)
+        self.assertIn("#ifdef HE36_FOUNDATION_APP\n  case HE36_COMMAND_SCAN_DIAGNOSTICS:", commands)
+        self.assertIn('#ifdef HE36_FOUNDATION_APP\n#include "he36_analog.h"', commands)
+        self.assertIn("#if defined(HE36_RGB_EFFECTS) && defined(HE36_PERSISTENT_SETTINGS)\n  case HE36_COMMAND_ADC_TUNING:", commands)
+        self.assertIn("byte 62 is fast-scan", header)
+        self.assertIn("byte 63 is counters-enabled", header)
+
+    def test_tuning_request_and_decode_are_read_only_and_little_endian(self):
+        packet = analog.tuning_request()
+        self.assertEqual(len(packet), 64)
+        self.assertEqual(packet[:3], bytes([0x9E, 0, 0]))
+        self.assertEqual(packet[3:], bytes(61))
+
+        reply = bytearray(64)
+        reply[:6] = bytes([0x9E, 0, 0, 1, 12, 0])
+        self.assertEqual(analog.decode_tuning_reply(bytes(reply)), {
+            "saved_sample_code": 1, "saved_settle_us": 12,
+        })
+        reply[1] = 1
+        with self.assertRaisesRegex(ValueError, "query failed"):
+            analog.decode_tuning_reply(bytes(reply))
+
+    def test_scan_stats_reply_reports_rate_and_errors(self):
+        reply = bytearray(64)
+        reply[0] = 0x96
+        struct.pack_into("<II", reply, 1, 5701, 2)
+        reply[9] = 1
+        self.assertEqual(analog.decode_scan_stats_reply(bytes(reply)), {
+            "reported_full_scan_hz": 5701,
+            "sensor_scan_errors": 2,
+            "saved_fifth_profile_active": True,
+        })
+
+    def test_scan_diagnostics_decode_version_fields_and_counters(self):
+        reply = bytearray(64)
+        reply[:13] = bytes([0x9F, 1, 1, 12, 0]) + struct.pack("<II", 12_000_000, 18_000_000)
+        struct.pack_into("<12I", reply, 13, *range(100, 112))
+        reply[61:64] = bytes([0, 1, 1])
+        decoded = analog.decode_scan_diagnostics_reply(bytes(reply))
+        self.assertEqual(decoded["active_sample_code"], 1)
+        self.assertEqual(decoded["active_settle_us"], 12)
+        self.assertEqual(decoded["adc_clock_hz"], 12_000_000)
+        self.assertEqual(decoded["tick_clock_hz"], 18_000_000)
+        self.assertEqual(decoded["counters"]["polls"], 100)
+        self.assertEqual(decoded["counters"]["max_bank_ticks"], 111)
+        self.assertFalse(decoded["raw_only"])
+        self.assertTrue(decoded["fast_scan"])
+        self.assertTrue(decoded["scan_counters_enabled"])
+
+        reply[1] = 2
+        with self.assertRaisesRegex(ValueError, "unsupported scan diagnostics version"):
+            analog.decode_scan_diagnostics_reply(bytes(reply))
+
+    def test_telemetry_page_and_wrapping_counters(self):
+        reply = bytes((0xA0, 1, 1, 0)) + struct.pack("<15I", *range(15))
+        self.assertEqual(analog.decode_telemetry_reply(reply, 1), tuple(range(15)))
+        with self.assertRaisesRegex(ValueError, "telemetry response"):
+            analog.decode_telemetry_reply(reply, 2)
+        self.assertEqual(analog.scan_counter_delta(0xFFFFFFFE, 3), 5)
+
     def test_request_is_read_only_analog_command(self):
         packet = analog.analog_request(21)
         self.assertEqual(len(packet), 64)

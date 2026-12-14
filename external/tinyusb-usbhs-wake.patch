@@ -1,0 +1,58 @@
+--- a/dcd_ch32_usbhs.c
++++ b/dcd_ch32_usbhs.c
+@@ -30,6 +30,7 @@
+ #if CFG_TUD_ENABLED && defined(TUP_USBIP_WCH_USBHS) && defined(CFG_TUD_WCH_USBIP_USBHS) && \
+   (CFG_TUD_WCH_USBIP_USBHS == 1)
+   #include "ch32_usbhs_reg.h"
++#include "he36_usb_hs.h"
+ 
+   #include "device/dcd.h"
+ 
+@@ -207,8 +208,21 @@
+   dcd_edpt_xfer(rhport, 0x80, NULL, 0);
+ }
+ 
++void dcd_disconnect(uint8_t rhport) {
++  (void) rhport;
++  he36_usbhs_wake_reset();
++  /* Physical pull-up control belongs to the board's recovery ladder. */
++}
++
++bool dcd_deinit(uint8_t rhport) {
++  (void) rhport;
++  he36_usbhs_wake_reset();
++  return true;
++}
++
+ void dcd_remote_wakeup(uint8_t rhport) {
+   (void) rhport;
++  he36_usbhs_wake_start();
+ }
+ 
+ void dcd_sof_enable(uint8_t rhport, bool en) {
+@@ -352,6 +366,8 @@
+ 
+   uint8_t int_flag = USBHSD->INT_FG;
+   uint8_t int_status = USBHSD->INT_ST;
++  if (int_flag & USBHS_BUS_RST_FLAG)
++    he36_usbhs_wake_reset();
+ 
+   if (int_flag & (USBHS_ISO_ACT_FLAG | USBHS_TRANSFER_FLAG)) {
+     uint8_t const token = int_status & MASK_UIS_TOKEN;
+@@ -427,12 +443,11 @@
+     EP_RX_CTRL(0) = USBHS_EP_R_RES_ACK | USBHS_EP_R_TOG_0;
+     EP_TX_CTRL(0) = USBHS_EP_T_RES_NAK | USBHS_EP_T_TOG_0;
+ 
+-    USBHSD->INT_FG = USBHS_BUS_RST_FLAG; /* Clear flag */
++    /* A suspend indication latched alongside reset belongs to the old bus. */
++    USBHSD->INT_FG = USBHS_BUS_RST_FLAG | (int_flag & USBHS_SUSPEND_FLAG);
+   } else if (int_flag & USBHS_SUSPEND_FLAG) {
+-    dcd_event_t event = {.rhport = rhport, .event_id = DCD_EVENT_SUSPEND};
+-    dcd_event_handler(&event, true);
+-
+-    USBHSD->INT_FG = USBHS_SUSPEND_FLAG; /* Clear flag */
++    USBHSD->INT_FG = USBHS_SUSPEND_FLAG;
++    he36_usbhs_note_suspend_irq();
+   }
+ }
+ #endif

@@ -46,6 +46,7 @@ void     he36_tick_init(void);
 uint64_t he36_ticks(void);
 uint64_t he36_micros(void);
 uint32_t he36_millis(void);
+uint32_t he36_tick_hz(void);
 void     he36_delay_us(uint32_t us);
 void     he36_delay_ms(uint32_t ms);
 
@@ -64,6 +65,9 @@ void     he36_delay_ms(uint32_t ms);
 typedef void (*he36_pump_fn)(void);
 void he36_pump_set(he36_pump_fn fn);
 void he36_pump(void);
+
+/* Record a bounded diagnostic and park on a board initialization failure. */
+HE36_NORETURN void he36_board_error_handler(const char *message);
 
 /* ---- diagnostics ---------------------------------------------------- */
 void he36_diag_init(void);

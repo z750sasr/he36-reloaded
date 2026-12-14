@@ -185,4 +185,46 @@ void test_settings_journal(void)
     HE36_CHECK(he36_settings_journal_load(&effects));
     HE36_CHECK_EQ(effects_lighting[sizeof(extended_lighting)], 10u);
     HE36_CHECK_EQ(effects_lighting[sizeof(extended_lighting) - 1u], 16u);
+
+    /* The version immediately before ADC timing has a one-byte tail. Verify
+     * the two-byte-aligned record start while migrating that journal schema. */
+    enum { PRE_TUNING_BYTES = sizeof(effects_lighting) + 1u };
+    static uint8_t pre_tuning_lighting[PRE_TUNING_BYTES];
+    const he36_settings_data_t pre_tuning = {
+        .config = s_config, .config_size = sizeof(s_config),
+        .lighting = pre_tuning_lighting, .lighting_size = sizeof(pre_tuning_lighting),
+        .legacy_lighting_size = LIGHTING_BYTES,
+        .layer_lighting_size = sizeof(effects_lighting),
+    };
+    HE36_CHECK(he36_settings_journal_load(&pre_tuning));
+    HE36_CHECK(memcmp(pre_tuning_lighting, effects_lighting, sizeof(effects_lighting)) == 0);
+    pre_tuning_lighting[sizeof(effects_lighting)] = 24u;
+    he36_settings_journal_changed();
+    complete_save(HE36_SETTINGS_SAVED);
+
+    static uint8_t tuned_lighting[PRE_TUNING_BYTES + 5u];
+    memset(tuned_lighting, 0xEE, sizeof(tuned_lighting));
+    const he36_settings_data_t tuned = {
+        .config = s_config, .config_size = sizeof(s_config),
+        .lighting = tuned_lighting, .lighting_size = sizeof(tuned_lighting),
+        .legacy_lighting_size = LIGHTING_BYTES,
+        .layer_lighting_size = sizeof(effects_lighting),
+        .pre_tuning_lighting_size = PRE_TUNING_BYTES,
+    };
+    HE36_CHECK(he36_settings_journal_load(&tuned));
+    HE36_CHECK(memcmp(tuned_lighting, pre_tuning_lighting, PRE_TUNING_BYTES) == 0);
+    for (unsigned i = PRE_TUNING_BYTES; i < sizeof(tuned_lighting); ++i) {
+        HE36_CHECK_EQ(tuned_lighting[i], 0u);
+    }
+    tuned_lighting[PRE_TUNING_BYTES + 1u] = 3u;
+    tuned_lighting[PRE_TUNING_BYTES + 2u] = 0u;
+    tuned_lighting[PRE_TUNING_BYTES + 3u] = 88u;
+    tuned_lighting[PRE_TUNING_BYTES + 4u] = 0u;
+    he36_settings_journal_changed();
+    complete_save(HE36_SETTINGS_SAVED);
+    memset(tuned_lighting, 0, sizeof(tuned_lighting));
+    HE36_CHECK(he36_settings_journal_load(&tuned));
+    HE36_CHECK_EQ(tuned_lighting[sizeof(effects_lighting)], 24u);
+    HE36_CHECK_EQ(tuned_lighting[PRE_TUNING_BYTES + 1u], 3u);
+    HE36_CHECK_EQ(tuned_lighting[PRE_TUNING_BYTES + 3u], 88u);
 }

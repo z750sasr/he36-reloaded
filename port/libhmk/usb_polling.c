@@ -12,6 +12,8 @@ void he36_usb_polling_init(void)
     s_boot_interval = he36_polling_requested(eeconfig->options.raw);
 }
 
+uint8_t he36_usb_boot_interval(void) { return s_boot_interval; }
+
 uint8_t he36_usb_polling_interval(bool high_speed)
 {
     return he36_polling_descriptor_interval(s_boot_interval, high_speed);

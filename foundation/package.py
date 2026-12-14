@@ -13,6 +13,7 @@ from validate_elf import Elf32, reset_target
 FLASH = 0x08000000
 APP = 0x08000100
 COMMIT = 0x0801DF00
+CALIBRATION = 0x0801E000
 RECOVERY = 0x08020000
 RECOVERY_END = 0x08030000
 PAGE = 256
@@ -68,6 +69,8 @@ def package(directory, recovery_elf):
     (directory / "he36_app_commit.bin").write_bytes(commit)
     regions = ((FLASH, "he36_reset_stub.bin", stub), (APP, "he36_hmk.bin", app),
                (COMMIT, "he36_app_commit.bin", commit), (RECOVERY, "he36_recovery.bin", recovery))
+    require(all(address + len(data) <= CALIBRATION or address >= RECOVERY
+                for address, _, data in regions), "Package overlaps the calibration journal")
     lines = []
     upper = None
     for start, name, data in regions:

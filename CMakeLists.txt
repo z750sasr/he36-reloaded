@@ -20,19 +20,103 @@ set(HE36_LED_LEVEL "100" CACHE STRING
 
 option(HE36_PERSISTENT_SETTINGS "Enable the experimental HE36 settings journal" OFF)
 option(HE36_FAST_SCAN "Build the experimental high-rate Hall scanner for libhmk" OFF)
+option(HE36_ADC_TIMER_TRIGGERED "Trigger settled ADC sequences from TIM4 CC4 at a clock-derived rate" OFF)
+option(HE36_ADC_DMA_IRQ_SCAN "Service finite TIM4 ADC transactions from DMA1 channel 1 IRQ" OFF)
+option(HE36_USB_RELIABLE_KEYBOARD "Completion-aware HE36 keyboard report transport" OFF)
+option(HE36_USB_KEYBOARD_TRANSITION_QUEUE "Queue logical keyboard report transitions" OFF)
 option(HE36_USB_KEYBOARD_PRIORITY "Process USB completions before the keyboard scan" OFF)
+option(HE36_USB_KEYBOARD_FAST_REARM "Rearm a queued keyboard report after TinyUSB dispatch" OFF)
+option(HE36_USB_KEYBOARD_EARLY_DISPATCH "Dispatch one pending USB event before layout" OFF)
+if(HE36_USB_KEYBOARD_EARLY_DISPATCH AND NOT HE36_USB_KEYBOARD_FAST_REARM)
+    message(FATAL_ERROR "Early USB dispatch requires fast keyboard rearm")
+endif()
 option(HE36_FOUNDATION "Build a relocated application and slow-flash recovery image" OFF)
+option(HE36_USB_STATUS_PAGES "Expose detailed read-only USB status" OFF)
+option(HE36_USB_REMOTE_WAKEUP "Enable hardware-timed USB remote wake in he36_hmk" OFF)
+set(HE36_COMPAT_STAGE 0 CACHE STRING "Ordered HID and lighting compatibility stage, 0..5")
+if(NOT HE36_COMPAT_STAGE MATCHES "^[0-5]$")
+    message(FATAL_ERROR "HE36_COMPAT_STAGE must be 0 through 5")
+endif()
+option(HE36_TRANSPORT_DIAGNOSTICS "Expose read-only ADC, RGB and USB counters" OFF)
+option(HE36_USB_PERF_DIAGNOSTICS "Measure existing keyboard report delivery timing" OFF)
+option(HE36_RGB_BRIGHTNESS_EXPERIMENT "Allow temporary RGB peak limits" OFF)
+if(HE36_COMPAT_STAGE GREATER_EQUAL 3 AND NOT HE36_RGB_BRIGHTNESS_EXPERIMENT)
+    message(FATAL_ERROR "The lighting compatibility stages require the existing RGB output limiter")
+endif()
+option(HE36_RGB_SMOOTH_30FPS "Render Foundation RGB at a scheduled 30 FPS" OFF)
+option(HE36_RGB_LIGHTBAR_60FPS "Schedule lightbar animations at 60 FPS" OFF)
+option(HE36_RGB_TRANSPORT_RECOVERY "Bound and recover stalled RGB transports" OFF)
+if(HE36_RGB_TRANSPORT_RECOVERY AND NOT HE36_RGB_SMOOTH_30FPS)
+    message(FATAL_ERROR "Transport recovery requires smooth RGB")
+endif()
+if(HE36_RGB_LIGHTBAR_60FPS AND NOT HE36_RGB_SMOOTH_30FPS)
+    message(FATAL_ERROR "HE36_RGB_LIGHTBAR_60FPS requires HE36_RGB_SMOOTH_30FPS")
+endif()
 option(HE36_RGB_EFFECTS "Install and run Foundation RGB effects from slow flash" OFF)
+option(HE36_SENSOR_RAW_ONLY "Skip BSP filtering and baseline updates while preserving the scan block layout" OFF)
+option(HE36_ADC_INTERLEAVED_POLLING "Add ADC scan service points between existing libhmk tasks" OFF)
+option(HE36_SCAN_DIAGNOSTICS "Expose ADC boundary and scan-poll counters over raw HID 0x9F" OFF)
+option(HE36_DIAGNOSTIC_FIXED_ADC_TUNING "Use diagnostic sample-code 1 / 12 us without changing saved tuning" OFF)
+option(HE36_DIAGNOSTIC_SKIP_RGB_RENDER "Skip LED configuration/render task for an isolated diagnostic run" OFF)
+option(HE36_BUILD_SCAN_BENCHMARK "Build a separate tight-loop acquisition-only Foundation image" OFF)
+set(HE36_SCANBENCH_SAMPLE_CODE 1 CACHE STRING "Scanbench ADC sample-time code")
+set(HE36_SCANBENCH_SETTLE_US 12 CACHE STRING "Scanbench bank settling time in microseconds")
+if(HE36_TRANSPORT_DIAGNOSTICS AND (NOT HE36_SCAN_DIAGNOSTICS OR
+    NOT HE36_USB_KEYBOARD_TRANSITION_QUEUE OR NOT HE36_RGB_SMOOTH_30FPS))
+    message(FATAL_ERROR "Transport diagnostics requires scan diagnostics, USB-P2 and 30 FPS RGB")
+endif()
+if(HE36_RGB_BRIGHTNESS_EXPERIMENT AND (NOT HE36_RGB_SMOOTH_30FPS OR HE36_RGB_DIAGNOSTIC))
+    message(FATAL_ERROR "RGB brightness experiment requires normal 30 FPS RGB")
+endif()
+if(HE36_RGB_SMOOTH_30FPS AND NOT HE36_RGB_EFFECTS)
+    message(FATAL_ERROR "HE36_RGB_SMOOTH_30FPS requires HE36_RGB_EFFECTS")
+endif()
 if(HE36_RGB_EFFECTS AND NOT HE36_FOUNDATION)
     message(FATAL_ERROR "HE36_RGB_EFFECTS requires HE36_FOUNDATION")
 endif()
 if(HE36_FOUNDATION)
+    # Foundation must keep its persistent settings journal, while scan speed
+    # and main-loop ordering remain independently opt-in for conservative
+    # recovery builds.
     set(HE36_PERSISTENT_SETTINGS ON)
-    set(HE36_FAST_SCAN ON)
-    set(HE36_USB_KEYBOARD_PRIORITY ON)
+endif()
+if(HE36_ADC_TIMER_TRIGGERED AND (NOT HE36_FOUNDATION OR NOT HE36_FAST_SCAN))
+    message(FATAL_ERROR "HE36_ADC_TIMER_TRIGGERED requires HE36_FOUNDATION and HE36_FAST_SCAN")
+endif()
+if(HE36_ADC_DMA_IRQ_SCAN AND (NOT HE36_ADC_TIMER_TRIGGERED OR
+        NOT HE36_RGB_EFFECTS OR NOT HE36_SCAN_DIAGNOSTICS))
+    message(FATAL_ERROR "HE36_ADC_DMA_IRQ_SCAN requires HE36_ADC_TIMER_TRIGGERED, HE36_RGB_EFFECTS and HE36_SCAN_DIAGNOSTICS")
+endif()
+foreach(_diag_option HE36_SENSOR_RAW_ONLY HE36_ADC_INTERLEAVED_POLLING
+        HE36_SCAN_DIAGNOSTICS HE36_DIAGNOSTIC_FIXED_ADC_TUNING
+        HE36_DIAGNOSTIC_SKIP_RGB_RENDER HE36_BUILD_SCAN_BENCHMARK)
+    if(${_diag_option} AND NOT HE36_FOUNDATION)
+        message(FATAL_ERROR "${_diag_option} requires HE36_FOUNDATION")
+    endif()
+endforeach()
+if(HE36_DIAGNOSTIC_SKIP_RGB_RENDER AND NOT HE36_RGB_EFFECTS)
+    message(FATAL_ERROR "HE36_DIAGNOSTIC_SKIP_RGB_RENDER requires HE36_RGB_EFFECTS")
 endif()
 
 set(HE36_RGB_DIAGNOSTIC OFF CACHE BOOL "libhmk RGB diagnostic sequence, 500 ms per step")
+option(HE36_PER_KEY_CALIBRATION "Enable guarded physical-key calibration" OFF)
+option(HE36_CALIBRATION_FLASH_WRITES "Enable qualified fast-flash calibration commits" OFF)
+if(HE36_USB_REMOTE_WAKEUP AND (NOT HE36_PER_KEY_CALIBRATION OR
+    NOT HE36_USB_KEYBOARD_TRANSITION_QUEUE OR HE36_COMPAT_STAGE LESS 1))
+    message(FATAL_ERROR "Remote wake requires calibrated input and completion-aware USB protocol tracking")
+endif()
+if(HE36_PER_KEY_CALIBRATION AND NOT HE36_ADC_DMA_IRQ_SCAN)
+    message(FATAL_ERROR "HE36_PER_KEY_CALIBRATION requires the Foundation IRQ scanner")
+endif()
+if(HE36_CALIBRATION_FLASH_WRITES AND NOT HE36_PER_KEY_CALIBRATION)
+    message(FATAL_ERROR "HE36_CALIBRATION_FLASH_WRITES requires HE36_PER_KEY_CALIBRATION")
+endif()
+option(HE36_OPTIMIZE_FOR_SPEED "Use -O2 instead of the default -Os for firmware and USB objects" OFF)
+if(HE36_OPTIMIZE_FOR_SPEED)
+    set(_he36_optimization_flag -O2)
+else()
+    set(_he36_optimization_flag -Os)
+endif()
 set(HE36_LED_KEY_ORDER "1" CACHE STRING "Key order: 0 RGB, 1 GRB")
 set(HE36_LED_BAR_ORDER "1" CACHE STRING "Bar order: 0 RGB, 1 GRB")
 if(NOT HE36_LED_LEVEL MATCHES "^[0-9]+$" OR HE36_LED_LEVEL GREATER 100)
@@ -183,7 +267,7 @@ function(he36_configure_image target)
         ${HE36_WARNING_FLAGS}
         -ffunction-sections -fdata-sections
         -fno-common -fno-builtin -fno-tree-loop-distribute-patterns
-        -Os -g3)
+        ${_he36_optimization_flag} -g3)
     target_compile_definitions(${target} PRIVATE
         HE36_TARGET=1
         HE36_DIAG_UART=${_he36_diag}
@@ -272,7 +356,7 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
         -Wall
         -ffunction-sections -fdata-sections
         -fno-common -fno-builtin
-        -Os -g3)
+        ${_he36_optimization_flag} -g3)
 
     add_executable(he36_usb
         ${HE36_PLATFORM_SOURCES}
@@ -307,7 +391,42 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
             "${HE36_LIBHMK_DIR}/src/wear_leveling.c")
 
         # TinyUSB built with the libhmk image settings (3 HID interfaces).
-        add_library(he36_hmk_tusb OBJECT ${_he36_tusb_sources})
+        set(_hmk_tusb_sources ${_he36_tusb_sources})
+        if(HE36_USB_REMOTE_WAKEUP)
+            find_package(Git REQUIRED)
+            set(_dcd_dir "${CMAKE_CURRENT_BINARY_DIR}/app-dcd")
+            set(_dcd "${HE36_TINYUSB_DIR}/src/portable/wch/dcd_ch32_usbhs.c")
+            set(_dcd_patch "${CMAKE_CURRENT_SOURCE_DIR}/external/tinyusb-usbhs-wake.patch")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_dcd_patch}" "${_dcd}")
+            file(MAKE_DIRECTORY "${_dcd_dir}")
+            execute_process(COMMAND "${Python3_EXECUTABLE}" -c
+                "from pathlib import Path; import sys; folder, *inputs = map(Path, sys.argv[1:]); [(folder / p.name).write_bytes(p.read_bytes().replace(bytes((13, 10)), bytes((10,)))) for p in inputs]"
+                "${_dcd_dir}" "${_dcd}" "${_dcd_patch}" COMMAND_ERROR_IS_FATAL ANY)
+            execute_process(COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply --no-index
+                "${_dcd_dir}/tinyusb-usbhs-wake.patch"
+                WORKING_DIRECTORY "${_dcd_dir}" COMMAND_ERROR_IS_FATAL ANY)
+            list(REMOVE_ITEM _hmk_tusb_sources "${_dcd}")
+            list(APPEND _hmk_tusb_sources "${_dcd_dir}/dcd_ch32_usbhs.c")
+        endif()
+        if(HE36_USB_KEYBOARD_EARLY_DISPATCH)
+            find_package(Git REQUIRED)
+            set(_usbd "${HE36_TINYUSB_DIR}/src/device/usbd.c")
+            set(_usbd_patch "${CMAKE_CURRENT_SOURCE_DIR}/external/tinyusb-usbd-one-event.patch")
+            set(_usbd_dir "${CMAKE_CURRENT_BINARY_DIR}/app-usbd")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_usbd}" "${_usbd_patch}")
+            file(MAKE_DIRECTORY "${_usbd_dir}")
+            execute_process(COMMAND "${Python3_EXECUTABLE}" -c
+                "from pathlib import Path; import sys; folder, src = map(Path, sys.argv[1:]); (folder / src.name).write_bytes(src.read_bytes().replace(bytes((13, 10)), bytes((10,))))"
+                "${_usbd_dir}" "${_usbd}" COMMAND_ERROR_IS_FATAL ANY)
+            execute_process(COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply --no-index
+                "${_usbd_patch}" WORKING_DIRECTORY "${_usbd_dir}" COMMAND_ERROR_IS_FATAL ANY)
+            list(REMOVE_ITEM _hmk_tusb_sources "${_usbd}")
+            list(APPEND _hmk_tusb_sources "${_usbd_dir}/usbd.c")
+        endif()
+        add_library(he36_hmk_tusb OBJECT ${_hmk_tusb_sources})
+        if(HE36_USB_REMOTE_WAKEUP)
+            target_include_directories(he36_hmk_tusb PRIVATE "${HE36_TINYUSB_DIR}/src/portable/wch")
+        endif()
         target_include_directories(he36_hmk_tusb PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/usb"
             "${HE36_TINYUSB_DIR}/src"
@@ -325,7 +444,7 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
             -Wall
             -ffunction-sections -fdata-sections
             -fno-common -fno-builtin
-            -Os -g3)
+            ${_he36_optimization_flag} -g3)
 
         # bsp/he36/board.c defines board_init() for the HE36 images; here the
         # libhmk port owns that symbol and nothing uses the pin descriptor.
@@ -359,12 +478,55 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
             BOARD_USB_FS=1
             HE36_USB_RHPORT=0
             HE36_USB48M_FROM_PHY=$<BOOL:${HE36_USB48M_FROM_PHY}>)
+        if(HE36_USB_REMOTE_WAKEUP)
+            target_compile_definitions(he36_hmk PRIVATE HE36_USB_REMOTE_WAKEUP=1)
+        endif()
         he36_configure_image(he36_hmk)
         if(HE36_FAST_SCAN)
             target_compile_definitions(he36_hmk PRIVATE HE36_FAST_SCAN=1)
         endif()
+        if(HE36_ADC_TIMER_TRIGGERED)
+            target_compile_definitions(he36_hmk PRIVATE HE36_ADC_TIMER_TRIGGERED=1)
+            if(HE36_ADC_DMA_IRQ_SCAN)
+                target_compile_definitions(he36_hmk PRIVATE HE36_ADC_DMA_IRQ_SCAN=1)
+            endif()
+        endif()
+        if(HE36_USB_KEYBOARD_TRANSITION_QUEUE)
+            if(NOT HE36_FOUNDATION OR NOT HE36_USB_RELIABLE_KEYBOARD)
+                message(FATAL_ERROR "Keyboard transition queue requires Foundation and completion-aware keyboard transport")
+            endif()
+            target_compile_definitions(he36_hmk PRIVATE HE36_USB_KEYBOARD_TRANSITION_QUEUE=1)
+        endif()
+        if(HE36_USB_RELIABLE_KEYBOARD)
+            target_compile_definitions(he36_hmk PRIVATE HE36_USB_RELIABLE_KEYBOARD=1)
+        endif()
         if(HE36_USB_KEYBOARD_PRIORITY)
             target_compile_definitions(he36_hmk PRIVATE HE36_USB_KEYBOARD_PRIORITY=1)
+        endif()
+        if(HE36_USB_KEYBOARD_FAST_REARM)
+            if(NOT HE36_USB_KEYBOARD_PRIORITY OR NOT HE36_USB_KEYBOARD_TRANSITION_QUEUE OR
+                NOT HE36_RGB_EFFECTS OR NOT HE36_PER_KEY_CALIBRATION OR HE36_COMPAT_STAGE LESS 2)
+                message(FATAL_ERROR "Fast keyboard rearm requires USB priority, USB-P2, RGB effects, per-key calibration and compatibility stage 2 or later")
+            endif()
+            target_compile_definitions(he36_hmk PRIVATE HE36_USB_KEYBOARD_FAST_REARM=1)
+        endif()
+        if(HE36_USB_KEYBOARD_EARLY_DISPATCH)
+            target_compile_definitions(he36_hmk PRIVATE HE36_USB_KEYBOARD_EARLY_DISPATCH=1)
+        endif()
+        if(HE36_SENSOR_RAW_ONLY)
+            target_compile_definitions(he36_hmk PRIVATE HE36_SENSOR_RAW_ONLY=1)
+        endif()
+        if(HE36_ADC_INTERLEAVED_POLLING)
+            target_compile_definitions(he36_hmk PRIVATE HE36_ADC_INTERLEAVED_POLLING=1)
+        endif()
+        if(HE36_SCAN_DIAGNOSTICS)
+            target_compile_definitions(he36_hmk PRIVATE HE36_SCAN_DIAGNOSTICS=1)
+        endif()
+        if(HE36_DIAGNOSTIC_FIXED_ADC_TUNING)
+            target_compile_definitions(he36_hmk PRIVATE HE36_DIAGNOSTIC_FIXED_ADC_TUNING=1)
+        endif()
+        if(HE36_DIAGNOSTIC_SKIP_RGB_RENDER)
+            target_compile_definitions(he36_hmk PRIVATE HE36_DIAGNOSTIC_SKIP_RGB_RENDER=1)
         endif()
         target_link_libraries(he36_hmk PRIVATE he36_hmk_tusb)
         if(HE36_FOUNDATION)
@@ -382,10 +544,56 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
             target_sources(he36_hmk PRIVATE port/libhmk/rgb_effects.c port/libhmk/rgb_install.c)
             set_source_files_properties(port/libhmk/rgb_effects.c PROPERTIES
                 COMPILE_OPTIONS "-fno-jump-tables;-fno-tree-switch-conversion")
+            if(HE36_RGB_BRIGHTNESS_EXPERIMENT)
+                target_compile_definitions(he36_hmk PRIVATE HE36_RGB_BRIGHTNESS_EXPERIMENT=1)
+            endif()
+            if(HE36_RGB_SMOOTH_30FPS)
+                target_compile_definitions(he36_hmk PRIVATE HE36_RGB_SMOOTH_30FPS=1)
+            endif()
+            if(HE36_RGB_LIGHTBAR_60FPS)
+                target_compile_definitions(he36_hmk PRIVATE HE36_RGB_LIGHTBAR_60FPS=1)
+            endif()
+            if(HE36_RGB_TRANSPORT_RECOVERY)
+                target_compile_definitions(he36_hmk PRIVATE HE36_RGB_TRANSPORT_RECOVERY=1)
+            endif()
             target_compile_definitions(he36_hmk PRIVATE HE36_RGB_EFFECTS=1)
             target_link_options(he36_hmk BEFORE PRIVATE -Wl,--defsym=__settings_start=0x0806C000)
             list(APPEND _metadata_mode --rgb-effects)
             list(APPEND _image_validation --rgb-effects)
+            if(HE36_USB_STATUS_PAGES)
+                if(NOT HE36_USB_KEYBOARD_TRANSITION_QUEUE)
+                    message(FATAL_ERROR "USB status pages require USB-P2")
+                endif()
+                target_compile_definitions(he36_hmk PRIVATE HE36_USB_STATUS_PAGES=1)
+                list(APPEND _metadata_mode --usb-status-pages)
+            endif()
+            if(HE36_USB_PERF_DIAGNOSTICS)
+                if(NOT HE36_USB_STATUS_PAGES OR NOT HE36_PER_KEY_CALIBRATION OR HE36_COMPAT_STAGE LESS 4)
+                    message(FATAL_ERROR "USB performance diagnostics require USB status, calibration and compatibility stage 4 or later")
+                endif()
+                target_sources(he36_hmk PRIVATE platform/ch32v305/usb_perf.c)
+                target_compile_definitions(he36_hmk PRIVATE HE36_USB_PERF_DIAGNOSTICS=1)
+            endif()
+            if(HE36_COMPAT_STAGE GREATER 0)
+                if(NOT HE36_USB_KEYBOARD_TRANSITION_QUEUE OR NOT HE36_RGB_SMOOTH_30FPS)
+                    message(FATAL_ERROR "The compatibility stages require USB-P2 and smooth RGB")
+                endif()
+                target_compile_definitions(he36_hmk PRIVATE HE36_COMPAT_STAGE=${HE36_COMPAT_STAGE})
+            endif()
+            if(HE36_COMPAT_STAGE GREATER_EQUAL 5)
+                if(NOT HE36_PERSISTENT_SETTINGS)
+                    message(FATAL_ERROR "Persistent lighting policy requires the settings journal")
+                endif()
+                list(APPEND _metadata_mode --lighting-policy)
+            endif()
+            if(HE36_TRANSPORT_DIAGNOSTICS)
+                target_compile_definitions(he36_hmk PRIVATE HE36_TRANSPORT_DIAGNOSTICS=1)
+                list(APPEND _metadata_mode --transport-diagnostics)
+            endif()
+            if(HE36_RGB_BRIGHTNESS_EXPERIMENT)
+                list(APPEND _metadata_mode --rgb-brightness-experiment)
+                list(APPEND _image_validation --rgb-brightness-experiment)
+            endif()
         endif()
         if(HE36_PERSISTENT_SETTINGS)
             set(_settings_metadata "${CMAKE_BINARY_DIR}/settings-metadata/metadata.h")
@@ -402,6 +610,16 @@ if(EXISTS "${HE36_TINYUSB_DIR}/src/tusb.h")
                 port/libhmk/settings.c)
             target_include_directories(he36_hmk BEFORE PRIVATE "${CMAKE_BINARY_DIR}/settings-metadata")
             target_compile_definitions(he36_hmk PRIVATE HE36_PERSISTENT_SETTINGS=1)
+            if(HE36_PER_KEY_CALIBRATION)
+                target_sources(he36_hmk PRIVATE port/libhmk/calibration.c
+                    platform/ch32v305/calibration_journal.c)
+                target_compile_definitions(he36_hmk PRIVATE HE36_PER_KEY_CALIBRATION=1)
+                list(APPEND _image_validation --per-key-calibration)
+                if(HE36_CALIBRATION_FLASH_WRITES)
+                    target_compile_definitions(he36_hmk PRIVATE HE36_CALIBRATION_FLASH_WRITES=1)
+                    list(APPEND _image_validation --calibration-writes)
+                endif()
+            endif()
             he36_add_artifacts(he36_hmk --settings-journal ${_image_validation})
         else()
             he36_add_artifacts(he36_hmk)
@@ -444,7 +662,43 @@ else()
     message(STATUS "TinyUSB not found at ${HE36_TINYUSB_DIR}; the USB image is not built")
 endif()
 
-# ------------------------------------------------ image 4: ADC stall probe --
+# ------------------------------------- image 4: acquisition-only benchmark --
+if(HE36_BUILD_SCAN_BENCHMARK)
+    if(NOT HE36_SCANBENCH_SAMPLE_CODE MATCHES "^[0-7]$" OR
+        NOT HE36_SCANBENCH_SETTLE_US MATCHES "^[1-9][0-9]*$" OR
+        HE36_SCANBENCH_SETTLE_US GREATER 500)
+        message(FATAL_ERROR "Scanbench tuning requires sample code 0-7 and settle time 1-500 us")
+    endif()
+    add_executable(he36_scanbench
+        ${HE36_PLATFORM_SOURCES}
+        bsp/he36/sensor.c
+        bsp/he36/sensor_map.c
+        platform/ch32v305/adc.c
+        src/app/main_scanbench.c)
+    target_include_directories(he36_scanbench PRIVATE foundation)
+    target_compile_definitions(he36_scanbench PRIVATE
+        HE36_FOUNDATION_APP=1
+        HE36_FAST_SCAN=1
+        HE36_RGB_EFFECTS=1
+        HE36_SENSOR_RAW_ONLY=1
+        HE36_SCAN_DIAGNOSTICS=1
+        HE36_SCANBENCH_SAMPLE_CODE=${HE36_SCANBENCH_SAMPLE_CODE}u
+        HE36_SCANBENCH_SETTLE_US=${HE36_SCANBENCH_SETTLE_US}u)
+    if(HE36_ADC_TIMER_TRIGGERED)
+        target_compile_definitions(he36_scanbench PRIVATE HE36_ADC_TIMER_TRIGGERED=1)
+        if(HE36_ADC_DMA_IRQ_SCAN)
+            target_compile_definitions(he36_scanbench PRIVATE HE36_ADC_DMA_IRQ_SCAN=1)
+        endif()
+    endif()
+    target_link_options(he36_scanbench BEFORE PRIVATE
+        -Wl,--defsym=__image_origin=0x08000100
+        -Wl,--defsym=__fast_len=0x1DE00
+        -Wl,--defsym=__image_ram_len=0x5FF8)
+    he36_configure_image(he36_scanbench)
+    he36_add_artifacts(he36_scanbench --foundation-app)
+endif()
+
+# ------------------------------------------------ image 5: ADC stall probe --
 # A one-shot diagnostic that runs the twelve Hall channels three ways and
 # publishes what each one did. Not part of any shipping image.
 add_executable(he36_adcprobe
@@ -484,7 +738,7 @@ if(EXISTS "${HE36_LIBHMK_DIR}/include/hardware/hardware.h")
         ${HE36_WARNING_FLAGS}
         -ffunction-sections -fdata-sections
         -fno-common -fno-builtin
-        -Os -g3)
+        ${_he36_optimization_flag} -g3)
     target_compile_definitions(he36_port_check PRIVATE
         HE36_TARGET=1
         HE36_LIBHMK=1

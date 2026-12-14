@@ -63,20 +63,33 @@ static int read_header(uint32_t slot, settings_header_t *header)
     const int legacy_slot = s_data.legacy_config_size && slot >= HE36_SETTINGS_LEGACY_START;
     const uint32_t capacity = (legacy_slot ? HE36_SETTINGS_LEGACY_SLOT_SIZE :
                                             HE36_SETTINGS_SLOT_SIZE) - HE36_SETTINGS_PAGE_SIZE;
+    const uint32_t lighting_size = header->lighting_size;
+    const int current_layout = lighting_size == s_data.lighting_size ||
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+        (s_data.adc_tuning_lighting_size && lighting_size == s_data.adc_tuning_lighting_size) ||
+        (s_data.lighting_policy_size && lighting_size == s_data.lighting_policy_size) ||
+#endif
+        (s_data.pre_tuning_lighting_size && lighting_size == s_data.pre_tuning_lighting_size) ||
+        (s_data.named_lighting_size && lighting_size == s_data.named_lighting_size) ||
+        (s_data.rgb_lighting_size && lighting_size == s_data.rgb_lighting_size) ||
+        (s_data.layer_lighting_size && lighting_size == s_data.layer_lighting_size) ||
+        (s_data.legacy_lighting_size && lighting_size == s_data.legacy_lighting_size);
+    const int previous_layout = lighting_size != 0u &&
+        ((s_data.legacy_lighting_size && lighting_size == s_data.legacy_lighting_size) ||
+         (s_data.layer_lighting_size && lighting_size == s_data.layer_lighting_size) ||
+         (s_data.rgb_lighting_size && lighting_size == s_data.rgb_lighting_size) ||
+         (s_data.named_lighting_size && lighting_size == s_data.named_lighting_size) ||
+         (s_data.pre_tuning_lighting_size && lighting_size == s_data.pre_tuning_lighting_size));
     return header->magic == SETTINGS_MAGIC &&
            header->format == SETTINGS_FORMAT &&
            header->config_size <= capacity &&
-           header->lighting_size <= capacity - header->config_size &&
-           ((!legacy_slot && header->config_size == s_data.config_size &&
-             (header->lighting_size == s_data.lighting_size ||
-              (s_data.named_lighting_size && header->lighting_size == s_data.named_lighting_size))) ||
+           lighting_size <= s_data.lighting_size &&
+           lighting_size <= capacity - header->config_size &&
+           ((!legacy_slot && header->config_size == s_data.config_size && current_layout) ||
             ((legacy_slot || !s_data.legacy_config_size) &&
              header->config_size == (s_data.legacy_config_size ?
                                      s_data.legacy_config_size : s_data.config_size) &&
-             header->lighting_size != 0u &&
-             (header->lighting_size == s_data.legacy_lighting_size ||
-              header->lighting_size == s_data.layer_lighting_size ||
-              header->lighting_size == s_data.rgb_lighting_size))) &&
+             previous_layout)) &&
            header->commit == SETTINGS_COMMIT &&
            header->header_crc == he36_crc32(header, offsetof(settings_header_t, header_crc)) &&
            header->payload_crc ==
@@ -94,10 +107,17 @@ int he36_settings_journal_load(const he36_settings_data_t *data)
     s_dirty = 1;
 
     if (data->config_size > capacity || data->lighting_size > capacity - data->config_size ||
+        (data->pre_tuning_lighting_size &&
+         data->pre_tuning_lighting_size > data->lighting_size) ||
         data->legacy_lighting_size > data->lighting_size ||
         data->layer_lighting_size > data->lighting_size ||
         data->rgb_lighting_size > data->lighting_size ||
         data->named_lighting_size > data->lighting_size ||
+        data->pre_tuning_lighting_size > data->lighting_size ||
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+        data->adc_tuning_lighting_size > data->lighting_size ||
+        data->lighting_policy_size > data->lighting_size ||
+#endif
         data->legacy_config_size > data->config_size) {
         return 0;
     }
@@ -132,9 +152,19 @@ int he36_settings_journal_load(const he36_settings_data_t *data)
     const uint8_t *payload = settings_address(s_active + HE36_SETTINGS_PAGE_SIZE);
     memcpy(s_data.config, payload, s_active_config_size);
     memcpy(s_data.lighting, payload + s_active_config_size, stored_lighting_size);
-    memset((uint8_t *)s_data.lighting + stored_lighting_size, 0,
-           s_data.lighting_size - stored_lighting_size);
+    if (stored_lighting_size < s_data.lighting_size) {
+        memset((uint8_t *)s_data.lighting + stored_lighting_size, 0,
+               s_data.lighting_size - stored_lighting_size);
+    }
     s_dirty = stored_lighting_size != s_data.lighting_size || s_active_config_size != s_data.config_size;
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+    /* This conversion only initializes runtime defaults. Keep the previous
+     * format until an actual settings change is saved. */
+    if (s_active_config_size == s_data.config_size &&
+        ((s_data.adc_tuning_lighting_size && stored_lighting_size == s_data.adc_tuning_lighting_size) ||
+         (s_data.lighting_policy_size && stored_lighting_size == s_data.lighting_policy_size)))
+        s_dirty = 0;
+#endif
     if (data->loaded_config_size) {
         *data->loaded_config_size = s_active_config_size;
     }

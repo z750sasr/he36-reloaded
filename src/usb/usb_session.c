@@ -25,6 +25,9 @@
  * kept in the .noinit mailbox across the resets, so it cannot loop.
  */
 #include "he36_usb_session.h"
+#ifdef HE36_LIBHMK
+#include "hid.h"
+#endif
 
 #ifdef HE36_USB_SESSION_DESC_STATS
 #include "he36_usb_descriptors.h"
@@ -37,6 +40,13 @@
 #include "he36_usb_watch.h"
 
 #include "tusb.h"
+#ifdef HE36_USB_REMOTE_WAKEUP
+#include "device/dcd.h"
+#include "he36_calibration.h"
+#include "he36_settings.h"
+#include "he36_usb_power.h"
+#include "matrix.h"
+#endif
 
 /* core_riscv.h: NVIC->CFGR = NVIC_KEY3 | (1 << 7) requests a system reset. */
 #define HE36_NVIC_KEY3 0xBEEF0000u
@@ -49,6 +59,144 @@ static uint16_t s_prev_frame;
 static uint8_t s_boot_spent;   /* resets this power-up has spent, mirrored */
 static int s_started;
 static int s_suspended;
+
+#ifdef HE36_USB_REMOTE_WAKEUP
+static he36_usb_power_t s_power;
+static volatile bool s_reset_pending;
+static uint32_t s_held[(NUM_KEYS + 31u) / 32u];
+static uint32_t s_resume_at, s_native_at_suspend, s_wake_signal_at_attempt;
+static bool s_flash_grace, s_resume_injected;
+static struct {
+    uint32_t suspend, resume, authorized, denied, physical, suppressed;
+    uint32_t attempts, accepted, timeouts, confirmed, native, fallback, cancelled;
+} s_wake_stats;
+
+static void wake_clear(void)
+{
+    if (s_power.pending || s_power.waiting || he36_usbhs_wake_active())
+        ++s_wake_stats.cancelled;
+    he36_usbhs_wake_cancel();
+    s_power = (he36_usb_power_t){0};
+    s_suspended = 0;
+    s_resume_injected = false;
+    s_flash_grace = false;
+}
+
+void tud_event_hook_cb(uint8_t rhport, uint32_t event, bool in_isr)
+{
+    (void)rhport;
+    (void)in_isr;
+    if (event == DCD_EVENT_BUS_RESET || event == DCD_EVENT_UNPLUGGED) {
+        he36_usbhs_wake_reset();
+        s_reset_pending = true;
+    }
+}
+
+bool he36_usb_wake_tracking(void)
+{
+    return s_suspended && !s_reset_pending;
+}
+
+void he36_usb_wake_sample(unsigned key, bool press_edge, uint8_t distance)
+{
+    uint32_t *const held = &s_held[key / 32u];
+    const uint32_t mask = 1u << (key % 32u);
+    if (*held & mask) {
+        if (!press_edge && distance <= 8u)
+            *held &= ~mask;
+        return;
+    }
+    if (!press_edge || he36_input_suppressed || he36_cal_guided())
+        return;
+    ++s_wake_stats.physical;
+    if (!he36_usb_power_press(&s_power) && s_power.allowed)
+        ++s_wake_stats.suppressed;
+}
+
+void he36_usb_wake_input_invalidated(void)
+{
+    s_power.pending = false;
+}
+
+bool he36_usb_flash_deferred(void)
+{
+    return tud_suspended() || s_suspended || he36_usbhs_wake_active() || s_flash_grace;
+}
+
+static void wake_poll(uint32_t now, uint16_t frame, bool mounted)
+{
+    if (s_reset_pending || (s_suspended && !mounted)) {
+        wake_clear();
+        s_reset_pending = false;
+    }
+    if (s_flash_grace && now - s_resume_at >= HE36_RESUME_FLASH_GRACE_MS)
+        s_flash_grace = false;
+    if (!s_suspended || !mounted || !tud_inited())
+        return;
+    const bool signaling = he36_usbhs_wake_active();
+    if (he36_usb_power_progress(&s_power, frame, now, signaling)) {
+        if (!tud_suspended() && !s_reset_pending) {
+            /* A real SOF can clear TinyUSB's flag before its callback runs.
+             * Converge local state even if that notification was lost. */
+            tud_resume_cb();
+            return;
+        }
+        const bool native = he36_usbhs_resume_irqs() != s_native_at_suspend;
+        hid_keyboard_queue_barrier();
+        /* TinyUSB's thread-context event path serializes its queue with IRQ85.
+         * A native SOF that already cleared suspend makes this unnecessary. */
+        if (!s_resume_injected && !s_reset_pending && he36_usbhs_confirm_resume()) {
+            s_resume_injected = true;
+            if (native)
+                ++s_wake_stats.native;
+            else
+                ++s_wake_stats.fallback;
+        }
+        return;
+    }
+    if (!tud_suspended())
+        return;
+    if (he36_usb_power_timeout(&s_power, now)) {
+        he36_usbhs_wake_cancel();
+        ++s_wake_stats.timeouts;
+    }
+    if (he36_input_suppressed || he36_cal_guided())
+        s_power.pending = false;
+    if (!signaling && !s_reset_pending && he36_usb_power_due(&s_power, now)) {
+        s_power.pending = false;
+        s_power.attempt_at = now;
+        ++s_wake_stats.attempts;
+        s_wake_signal_at_attempt = he36_usbhs_wake_completed();
+        const bool accepted = tud_remote_wakeup();
+        s_wake_stats.accepted += accepted;
+        /* Even a rejected request is rate-limited until a later physical edge. */
+        s_power.waiting = true;
+    }
+}
+
+void he36_usb_power_status(uint8_t page, uint32_t words[14])
+{
+    if (page == 0u) {
+        words[9] = (tud_suspended() ? 1u : 0u) | (s_suspended ? 2u : 0u) |
+            (s_power.allowed ? 4u : 0u) | (s_power.pending ? 8u : 0u) |
+            (he36_usbhs_wake_active() ? 16u : 0u) | (s_power.waiting ? 32u : 0u);
+        words[10] = s_wake_stats.suspend;
+        words[11] = s_wake_stats.resume;
+        words[12] = s_wake_stats.authorized;
+        words[13] = s_wake_stats.denied;
+    } else if (page == 1u) {
+        words[10] = s_wake_stats.physical;
+        words[11] = s_wake_stats.attempts;
+        words[12] = s_wake_stats.accepted;
+        words[13] = he36_usbhs_wake_completed();
+    } else {
+        words[10] = s_wake_stats.timeouts;
+        words[11] = s_wake_stats.confirmed;
+        words[12] = s_wake_stats.native;
+        words[13] = s_wake_stats.fallback;
+    }
+}
+#endif
 
 static void session_reset_chip(void)
 {
@@ -102,7 +250,14 @@ static void session_rebuild(void)
 
     /* Order matters: drop the device stack first so its endpoints and DMA
      * windows are released before the PHY loses its clock. */
+#ifdef HE36_USB_REMOTE_WAKEUP
+    wake_clear();
+    s_reset_pending = false;
+#endif
     (void)tud_deinit(HE36_USB_RHPORT);
+#ifdef HE36_USB_RELIABLE_KEYBOARD
+    hid_keyboard_transport_reset();
+#endif
     he36_delay_ms(2u);
     he36_usbhs_soft_reset();
     if (he36_usbhs_clock_enable() != 0) {
@@ -159,11 +314,13 @@ void he36_usb_session_poll(void)
     traffic = (frame != s_prev_frame) ? 1 : 0;
     s_prev_frame = frame;
     mounted = tud_mounted() ? 1 : 0;
-    /* This DCD never emits a resume callback. Frame progress is the proof that
-     * the host resumed, so do not let a stale suspend callback veto recovery. */
-    if (traffic != 0) {
+#ifdef HE36_USB_REMOTE_WAKEUP
+    wake_poll(now, frame, mounted != 0);
+#else
+    /* The stock DCD does not deliver a resume callback here. */
+    if (traffic != 0)
         s_suspended = 0;
-    }
+#endif
 
     /* The watcher is stepped unconditionally: it owns the frame statistics and
      * the "a host once talked to us" latch, and it answers NONE until that
@@ -264,18 +421,60 @@ void he36_usb_session_stats(he36_usb_session_stats_t *out)
  */
 void tud_suspend_cb(bool remote_wakeup_en)
 {
+#ifdef HE36_USB_REMOTE_WAKEUP
+    if (s_reset_pending || !tud_mounted() || !tud_suspended() || s_suspended)
+        return;
+    s_power = (he36_usb_power_t){
+        .since = he36_millis(), .frame = he36_usbhs_frame(), .allowed = remote_wakeup_en,
+    };
+    for (unsigned key = 0; key < NUM_KEYS; ++key) {
+        if ((key & 31u) == 0u)
+            s_held[key / 32u] = 0u;
+        if (key_matrix[key].is_pressed || key_matrix[key].distance > 8u)
+            s_held[key / 32u] |= 1u << (key % 32u);
+    }
+    s_native_at_suspend = he36_usbhs_resume_irqs();
+    ++s_wake_stats.suspend;
+    s_wake_stats.authorized += remote_wakeup_en;
+    s_wake_stats.denied += !remote_wakeup_en;
+    hid_keyboard_suspend_boundary();
+#else
     (void)remote_wakeup_en;
+#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
+    hid_keyboard_queue_barrier();
+#endif
+#endif
     s_suspended = 1;
 }
 
 void tud_resume_cb(void)
 {
+#ifdef HE36_USB_REMOTE_WAKEUP
+    if (!s_suspended || s_reset_pending)
+        return;
+    ++s_wake_stats.resume;
+    s_wake_stats.confirmed += s_power.waiting && !he36_usbhs_wake_active() &&
+                             s_wake_signal_at_attempt != he36_usbhs_wake_completed();
+    he36_usbhs_wake_cancel();
+    s_power = (he36_usb_power_t){0};
+    s_resume_injected = false;
+    s_flash_grace = true;
+    s_resume_at = he36_millis();
+    hid_keyboard_queue_barrier();
+#endif
     s_suspended = 0;
 }
 
 void tud_mount_cb(void)
 {
+#ifdef HE36_USB_REMOTE_WAKEUP
+    wake_clear();
+    s_reset_pending = false;
+#endif
     s_suspended = 0;
+#ifdef HE36_LIBHMK
+    hid_reset_reports();
+#endif
 #ifdef HE36_USB_SESSION_DESC_STATS
     he36_usb_desc_note_mount();
 #endif
@@ -283,6 +482,13 @@ void tud_mount_cb(void)
 
 void tud_umount_cb(void)
 {
+#ifdef HE36_USB_REMOTE_WAKEUP
+    wake_clear();
+    s_reset_pending = false;
+#endif
+#ifdef HE36_USB_RELIABLE_KEYBOARD
+    hid_keyboard_transport_reset();
+#endif
     /* The host dropped us. Let the frame counter decide when it is really
      * gone; a umount event alone is often followed by a re-enumeration. */
 }

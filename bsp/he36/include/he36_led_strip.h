@@ -4,6 +4,7 @@
  */
 #ifndef HE36_LED_STRIP_H
 #define HE36_LED_STRIP_H
+#include <stdbool.h>
 #include <stdint.h>
 
 #define HE36_LED_KEY_COUNT 36u
@@ -49,6 +50,44 @@
 
 typedef struct { uint8_t r, g, b; } he36_led_rgb_t;
 
+#ifdef HE36_RGB_SMOOTH_30FPS
+typedef struct {
+    uint32_t scheduled, rendered, changed, unchanged;
+    uint32_t started, completed, errors, missed, obsolete;
+    uint32_t encoding_restarts, max_render_ticks, max_encode_us;
+    uint32_t last_complete_us, interval_us, max_interval_us, completed_millifps;
+} he36_rgb_frame_stats_t;
+
+extern volatile he36_rgb_frame_stats_t g_he36_rgb_frames[2];
+
+static inline uint8_t he36_led_output_channel(uint8_t channel)
+{
+    const unsigned capped = channel > HE36_LED_CHANNEL_CAP ? HE36_LED_CHANNEL_CAP : channel;
+    return (uint8_t)(capped * HE36_LED_LEVEL / 100u);
+}
+#endif
+
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+#define HE36_LED_CAP_STEPS 4u
+unsigned he36_led_cap_step(unsigned zone);
+int he36_led_set_cap_step(unsigned zone, unsigned step);
+/* Finalize one zone and report whether any physical output channel differs. */
+int he36_led_finalize(he36_led_rgb_t *out, const he36_led_rgb_t *colors,
+                      unsigned count, unsigned step, unsigned overlay_index,
+                      he36_led_rgb_t overlay_color);
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
+#define HE36_CAPS_LED_CHAIN_INDEX 25u
+void he36_led_set_caps_indicator(bool enabled, he36_led_rgb_t color);
+bool he36_led_zone_allowed(unsigned zone);
+#if HE36_COMPAT_STAGE >= 4
+void he36_led_set_zone_allowed(unsigned zone, bool allowed);
+#endif
+#endif
+void he36_led_encode_final_pwm(uint8_t out[24], he36_led_rgb_t color, unsigned order,
+                               uint8_t one_ticks);
+void he36_led_encode_final_spi(uint8_t out[12], he36_led_rgb_t color, unsigned order);
+#endif
+
 /* Pure helpers, shared by firmware and host regression tests. */
 uint32_t he36_led_timer_hz(uint32_t hclk, uint32_t cfgr0, unsigned apb2);
 void he36_led_encode_pixel(uint8_t out[24], he36_led_rgb_t color,
@@ -65,6 +104,9 @@ void he36_led_init(void);
 void he36_led_poll(void);
 /* True when neither chain is emitting a clock-sensitive waveform. */
 int he36_led_clock_change_safe(void);
+#ifdef HE36_RGB_TRANSPORT_RECOVERY
+void he36_led_recovery_status(unsigned zone, uint32_t words[15]);
+#endif
 /* Default OFF: blank until host configuration, and blank on suspend/unplug.
  * Shadow colors are retained; only encoded output is gated. */
 void he36_led_set_power(unsigned enabled);

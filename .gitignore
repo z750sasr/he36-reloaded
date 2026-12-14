@@ -7,6 +7,8 @@
 /backup/
 
 # tool output
+/tools/profile-switcher/build/
+/tools/profile-switcher/dist/
 *.o
 *.obj
 *.d

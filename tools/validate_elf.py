@@ -245,7 +245,7 @@ def check_flashprobe_inert(c: Checker, elf: Elf32) -> None:
             f"linked writer symbols: {linked}" if linked else "no known flash/store writers linked")
 
 
-def check_rgb_layout(c: Checker, elf: Elf32) -> None:
+def check_rgb_layout(c: Checker, elf: Elf32, brightness_experiment: bool = False) -> None:
     """A linked RGB transport must keep DMA data in SRAM and hot code fast."""
     if "he36_led_poll" not in elf.symbols:
         return
@@ -256,7 +256,9 @@ def check_rgb_layout(c: Checker, elf: Elf32) -> None:
                 f"{name} at 0x{addr:08x}, size {size}")
         c.check(f"rgb.{name}.size", size == expected, f"{size} bytes (expect {expected})")
         c.check(f"rgb.{name}.alignment", addr % 4 == 0, f"0x{addr:08x}")
-    for name in ("he36_led_poll", "he36_led_encode_pixel"):
+    encoders = (("he36_led_finalize", "he36_led_encode_final_pwm", "he36_led_encode_final_spi")
+                if brightness_experiment else ("he36_led_encode_pixel",))
+    for name in ("he36_led_poll", *encoders):
         addr = elf.symbols.get(name, 0)
         size = elf.symbol_sizes.get(name, 0)
         c.check(f"rgb.{name}.fast", FLASH_START <= addr and addr + size <= CONFIG_START,
@@ -442,6 +444,9 @@ def main() -> int:
                     help="require the bounded, SRAM-resident settings writer")
     ap.add_argument("--foundation-app", action="store_true")
     ap.add_argument("--rgb-effects", action="store_true")
+    ap.add_argument("--rgb-brightness-experiment", action="store_true")
+    ap.add_argument("--per-key-calibration", action="store_true")
+    ap.add_argument("--calibration-writes", action="store_true")
     args = ap.parse_args()
     if args.foundation_app:
         FLASH_START = 0x08000100
@@ -508,7 +513,7 @@ def main() -> int:
 
     # ---- USB report descriptor -----------------------------------------
     check_report_descriptor(c, elf, image)
-    check_rgb_layout(c, elf)
+    check_rgb_layout(c, elf, args.rgb_brightness_experiment)
     if args.flashprobe_inert:
         check_flashprobe_inert(c, elf)
 
@@ -603,6 +608,17 @@ def main() -> int:
     else:
         c.check("sections.wxor", not exec_ram,
                 f"executable RAM sections: {[sh['name_str'] for sh in exec_ram]}")
+
+    if args.per_key_calibration:
+        c.check("symbols.calibration_partition",
+                elf.symbols.get("__calibration_start") == 0x0801E000 and
+                elf.symbols.get("__calibration_end") == 0x08020000 and
+                CONFIG_START == 0x0801DF00,
+                "8 KiB calibration window follows the dedicated app commit page")
+        c.check("symbols.calibration_writer",
+                ("he36_flash_calibration_page" in elf.symbols) == args.calibration_writes and
+                not any(name in elf.symbols for name in ("he36_store_save", "he36_store_erase")),
+                "calibration writer matches the opt-in and excludes the legacy store")
 
     ordered = sorted(alloc, key=lambda s: s["addr"])
     overlaps = []

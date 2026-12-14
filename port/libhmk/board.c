@@ -107,7 +107,12 @@ void board_enter_bootloader(void)
 
 void board_error_handler(void)
 {
-    he36_mailbox_log(&g_he36_mailbox, "board_error_handler");
+    he36_board_error_handler("board_error_handler");
+}
+
+HE36_NORETURN void he36_board_error_handler(const char *message)
+{
+    he36_mailbox_log(&g_he36_mailbox, message);
     he36_mailbox_update();
     for (;;) {
         __asm__ volatile("nop");

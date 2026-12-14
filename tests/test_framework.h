@@ -32,6 +32,9 @@ extern int g_he36_failures;
     } while (0)
 
 void test_clock_plan(void);
+void test_adc_timing(void);
+void test_adc_sequence(void);
+void test_adc_transaction(void);
 void test_led(void);
 void test_led_config(void);
 void test_crc32(void);

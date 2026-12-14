@@ -4,7 +4,14 @@
 #include <stddef.h>
 #include "eeconfig.h"
 #include "he36_led_config.h"
+#ifdef HE36_PER_KEY_CALIBRATION
+#include "he36_calibration.h"
+#endif
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+#include "he36_sensor.h"
+#endif
 #include "he36_platform.h"
+#include "he36_sensor.h"
 
 _Static_assert(sizeof(eeconfig_t) + HE36_LED_PALETTE_SIZE
                <= HE36_SETTINGS_SLOT_SIZE - HE36_SETTINGS_PAGE_SIZE,
@@ -65,6 +72,11 @@ void he36_settings_init(void)
         .layer_lighting_size = HE36_LED_LAYER_PALETTE_SIZE,
         .rgb_lighting_size = HE36_LED_RGB_PALETTE_SIZE,
         .named_lighting_size = HE36_LED_NAMED_PALETTE_SIZE,
+        .pre_tuning_lighting_size = HE36_LED_PRE_TUNING_PALETTE_SIZE,
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+        .adc_tuning_lighting_size = HE36_LED_ADC_TUNING_PREFIX_SIZE,
+        .lighting_policy_size = HE36_LED_LIGHTING_PREFIX_SIZE,
+#endif
         .legacy_config_size = LEGACY_CONFIG_SIZE,
         .loaded_config_size = &loaded_config_size,
 #endif
@@ -113,21 +125,52 @@ void he36_settings_config_changed(uint32_t offset, uint32_t length)
     he36_settings_changed();
 }
 
+#ifdef HE36_USB_REMOTE_WAKEUP
+#include "he36_usb_session.h"
+#endif
+
 void he36_settings_task(void)
 {
+#ifdef HE36_USB_REMOTE_WAKEUP
+    if (he36_usb_flash_deferred())
+        return;
+#endif
     static uint32_t last_page_end;
     const uint32_t now = (uint32_t)he36_micros();
+#ifdef HE36_PER_KEY_CALIBRATION
+    he36_cal_tick(he36_millis());
+#endif
     /* Give USB and scan several normal loop passes between page operations. */
     if (he36_settings_journal_status() == HE36_SETTINGS_BUSY &&
         (uint32_t)(now - last_page_end) >= 2000u && he36_led_clock_change_safe()) {
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+        he36_sensor_pause();
+#endif
         he36_settings_journal_task();
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+        he36_sensor_resume();
+#endif
 #ifdef HE36_RGB_EFFECTS
         if (he36_settings_journal_status() == HE36_SETTINGS_SAVED) {
             use_saved_fifth_profile();
         }
 #endif
         last_page_end = (uint32_t)he36_micros();
+#ifdef HE36_PER_KEY_CALIBRATION
+        he36_cal_pause_observations();
+#endif
     }
+#ifdef HE36_CALIBRATION_FLASH_WRITES
+    else if (he36_settings_journal_status() != HE36_SETTINGS_BUSY &&
+             now - last_page_end >= 2000u && he36_led_clock_change_safe() &&
+             he36_cal_page_ready()) {
+        he36_sensor_pause();
+        he36_cal_page_service();
+        he36_sensor_resume();
+        he36_cal_pause_observations();
+        last_page_end = (uint32_t)he36_micros();
+    }
+#endif
 }
 
 #ifdef HE36_RGB_EFFECTS
