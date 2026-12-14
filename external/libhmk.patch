@@ -255,6 +255,19 @@ index b5f34e7..1df27e8 100644
 +#ifdef HE36_PER_KEY_CALIBRATION
 +bool layout_calibration_key_owned(unsigned key);
 +#endif
+diff --git a/include/lib/usqrt.h b/include/lib/usqrt.h
+index e631a42..7a41501 100644
+--- a/include/lib/usqrt.h
++++ b/include/lib/usqrt.h
+@@ -22,7 +22,7 @@
+ // Adapted from https://www.azillionmonkeys.com/qed/ulerysqroot.pdf
+ //--------------------------------------------------------------------+
+ 
+-static uint16_t usqrt16(uint16_t x) {
++static inline uint16_t usqrt16(uint16_t x) {
+   uint16_t t, g = 0;
+ 
+ #define USQRT16_STEP(n)                                                        \
 diff --git a/include/matrix.h b/include/matrix.h
 index 1b1052a..cfa0e3d 100644
 --- a/include/matrix.h
