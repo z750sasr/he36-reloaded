@@ -942,6 +942,18 @@ void he36_led_config_init(uint8_t initial_profile)
 
 void he36_led_config_task(uint8_t profile, uint8_t layer)
 {
+#ifdef HE36_RGB_EFFECTS
+    he36_led_config_task_at(profile, layer, he36_millis());
+#else
+    he36_led_config_task_at(profile, layer, 0u);
+#endif
+}
+
+void he36_led_config_task_at(uint8_t profile, uint8_t layer, uint32_t now)
+{
+#ifndef HE36_RGB_EFFECTS
+    (void)now;
+#endif
     if (!s_initialized || profile >= HE36_LED_CONFIG_PROFILES || layer > HE36_FN_LAYERS) {
         return;
     }
@@ -964,7 +976,6 @@ void he36_led_config_task(uint8_t profile, uint8_t layer)
 #endif
     }
 #ifdef HE36_RGB_EFFECTS
-    const uint32_t now = he36_millis();
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
 #ifdef HE36_PER_KEY_CALIBRATION
     lighting_task(now, he36_cal_guided());

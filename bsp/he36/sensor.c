@@ -419,7 +419,7 @@ static int irq_scan_recover(void)
     return irq_scan_start();
 }
 
-static int sensor_poll(void)
+static int sensor_poll(uint32_t now)
 {
     if (!s_running) {
         return -1;
@@ -431,7 +431,9 @@ static int sensor_poll(void)
         return irq_scan_recover();
     }
     const uint32_t last_pass = atomic_load_explicit(&s_pass_at, memory_order_relaxed);
-    if (scan_now() - last_pass > scan_time(HE36_SENSOR_STALL_US)) {
+    const uint32_t age = now - last_pass;
+    if (age > scan_time(HE36_SENSOR_STALL_US) &&
+        scan_now() - last_pass > scan_time(HE36_SENSOR_STALL_US)) {
         he36_adc_dma_irq_disable();
         /* Recheck after excluding the ISR so a late valid completion wins. */
         if (last_pass == atomic_load_explicit(&s_pass_at, memory_order_relaxed)) {
@@ -857,7 +859,11 @@ int he36_sensor_poll(void)
     s_diag_last_poll_at = now;
     s_diag_have_poll = 1;
 #endif
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    return sensor_poll(now);
+#else
     return sensor_poll();
+#endif
 }
 
 uint16_t he36_sensor_value(uint16_t key)

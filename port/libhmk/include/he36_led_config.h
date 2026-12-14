@@ -98,6 +98,7 @@ enum {
 /* Colors are indexed by sensor key number, not LED-chain position. */
 void he36_led_config_init(uint8_t profile);
 void he36_led_config_task(uint8_t profile, uint8_t layer);
+void he36_led_config_task_at(uint8_t profile, uint8_t layer, uint32_t now);
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
 #define HE36_LIGHTING_MOTION_ON 16u
 #define HE36_LIGHTING_MOTION_OFF 8u

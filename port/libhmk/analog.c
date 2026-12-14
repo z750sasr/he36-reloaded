@@ -542,7 +542,7 @@ void analog_task(void)
     }
     he36_mailbox_publish(now);
 #ifndef HE36_DIAGNOSTIC_SKIP_RGB_RENDER
-    he36_led_config_task(eeconfig->current_profile, layout_get_current_layer());
+    he36_led_config_task_at(eeconfig->current_profile, layout_get_current_layer(), now);
 #endif
 
     const uint32_t scan_elapsed = now - s_scan_window_ms;
