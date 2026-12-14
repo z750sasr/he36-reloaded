@@ -57,7 +57,7 @@
  * would parallel two sensor columns onto the same ADC input.
  *
  * The actual bank switching lives in bsp/he36/sensor.c; this file is the
- * adapter that scatters the published bank into libhmk's adc_values[].
+ * adapter that exposes defensively published samples in libhmk's key order.
  */
 
 _Static_assert(NUM_KEYS == HE36_KEY_COUNT, "NUM_KEYS does not match the HE36 key map");
@@ -75,7 +75,9 @@ static const uint8_t mux_channels[ADC_NUM_MUX_INPUTS] = ADC_MUX_INPUT_CHANNELS;
 _Static_assert(M_ARRAY_SIZE(mux_input_matrix) == (1 << ADC_NUM_MUX_SELECT_PINS),
                "ADC_MUX_INPUT_MATRIX must have one row per select code");
 
+#ifndef HE36_RGB_EFFECTS
 static volatile uint16_t adc_values[NUM_KEYS];
+#endif
 #if HE36_RGB_DIAGNOSTIC || !defined(HE36_RGB_SMOOTH_30FPS)
 static uint32_t s_last_led_refresh_ms;
 #endif
@@ -174,11 +176,13 @@ void he36_scan_telemetry_command(const uint8_t request[64], uint8_t response[64]
     case 2:
     case 3:
     case 4: {
+#if HE36_DETAILED_PERF_TIMING
         /* Five count/total/max triples per page, with zero padding on page 4. */
         const size_t offset = (page - 2u) * sizeof(words);
         const size_t left = sizeof(g_he36_scan_timings) - offset;
         memcpy(words, (const uint8_t *)&g_he36_scan_timings + offset,
                left < sizeof(words) ? left : sizeof(words));
+#endif
         if (page == 4u) {
             words[3] = g_he36_scan_counters.settings_pauses;
 #ifdef HE36_ADC_DMA_IRQ_SCAN
@@ -317,9 +321,6 @@ static void analog_publish(void)
         return;
 #endif
     const unsigned first = bank * HE36_COLUMN_COUNT;
-    for (unsigned slot = 0; slot < HE36_COLUMN_COUNT; ++slot) {
-        adc_values[first + slot] = g_he36_scan.raw[first + slot];
-    }
     matrix_scan_bank(first, HE36_COLUMN_COUNT);
 #else
     const uint8_t code = he36_bank_select_code[bank];
@@ -342,9 +343,11 @@ void analog_init(void)
 #if defined(HE36_RGB_EFFECTS) && defined(HE36_PERSISTENT_SETTINGS)
     he36_adc_tuning_init();
 #endif
+#ifndef HE36_RGB_EFFECTS
     for (unsigned i = 0; i < NUM_KEYS; i++) {
         adc_values[i] = 0u;
     }
+#endif
 
 #ifdef HE36_DIAGNOSTIC_FIXED_ADC_TUNING
     /* Keep saved 0x9E values intact while applying this image's explicit
@@ -578,4 +581,13 @@ void analog_task(void)
 #endif
 }
 
-uint16_t analog_read(uint8_t key) { return (key < NUM_KEYS) ? adc_values[key] : 0u; }
+uint16_t analog_read(uint8_t key)
+{
+#ifdef HE36_RGB_EFFECTS
+    /* Matrix processing runs after bank and calibration generation validation.
+     * This array is published by foreground; IRQ and DMA own other buffers. */
+    return (key < NUM_KEYS) ? g_he36_scan.raw[key] : 0u;
+#else
+    return (key < NUM_KEYS) ? adc_values[key] : 0u;
+#endif
+}

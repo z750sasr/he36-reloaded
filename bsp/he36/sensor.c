@@ -44,7 +44,9 @@ static uint32_t s_seen_passes;   /* passes already consumed */
 #include "he36_scan_telemetry.h"
 he36_scan_perf_t g_he36_scan_perf;
 he36_scan_counters_t g_he36_scan_counters;
+#if HE36_DETAILED_PERF_TIMING
 he36_scan_timings_t g_he36_scan_timings;
+#endif
 static uint32_t s_diag_last_bank_at;
 static int s_diag_have_bank;
 static uint32_t s_diag_last_poll_at;
@@ -101,21 +103,14 @@ static inline uint32_t scan_time(uint32_t microseconds)
  * pass boundary cannot smuggle half-settled samples into the published pass.
  */
 
-/* Computed from the canonical wiring once, before any backend starts. */
-static struct {
+static const struct {
     he36_gpio_regs_t *gpio;
     uint32_t mask;
-} s_bank_output[HE36_BANK_COUNT];
-
-static he36_gpio_regs_t *port_regs(char port)
-{
-    switch (port) {
-    case 'A': return HE36_GPIOA;
-    case 'B': return HE36_GPIOB;
-    case 'C': return HE36_GPIOC;
-    default: return HE36_GPIOD;
-    }
-}
+} s_bank_output[HE36_BANK_COUNT] = {
+#define BANK_OUTPUT(port, pin) {HE36_GPIO##port, 1u << (pin)},
+    HE36_BANK_PIN_ROWS(BANK_OUTPUT)
+#undef BANK_OUTPUT
+};
 
 /*
  * Drive every bank enable high (inactive). Called before enabling any bank so
@@ -516,7 +511,9 @@ int he36_sensor_init(uint8_t adc_sample_code, uint16_t settle_us)
 #ifdef HE36_SCAN_DIAGNOSTICS
     g_he36_scan_perf = (he36_scan_perf_t){0};
     g_he36_scan_counters = (he36_scan_counters_t){0};
+#if HE36_DETAILED_PERF_TIMING
     g_he36_scan_timings = (he36_scan_timings_t){0};
+#endif
     s_diag_have_bank = 0;
     s_diag_last_poll_at = 0u;
     s_diag_bank_passes = 0u;
@@ -525,10 +522,8 @@ int he36_sensor_init(uint8_t adc_sample_code, uint16_t settle_us)
 
     /* Bank enables: push-pull outputs, all inactive before anything else. */
     for (unsigned i = 0; i < HE36_BANK_COUNT; i++) {
-        he36_gpio_regs_t *g = port_regs(he36_bank_pins[i].port);
-        const uint32_t mask = 1u << he36_bank_pins[i].pin;
-        s_bank_output[i].gpio = g;
-        s_bank_output[i].mask = mask;
+        he36_gpio_regs_t *g = s_bank_output[i].gpio;
+        const uint32_t mask = s_bank_output[i].mask;
         he36_gpio_clock(g);
         he36_gpio_write(g, mask, mask); /* Preload inactive before enabling output. */
         he36_gpio_config(g, he36_bank_pins[i].pin, HE36_GPIO_OUT_PP_50);

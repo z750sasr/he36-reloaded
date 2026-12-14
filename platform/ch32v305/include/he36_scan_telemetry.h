@@ -58,6 +58,8 @@ typedef struct {
 } he36_scan_timings_t;
 
 extern he36_scan_counters_t g_he36_scan_counters;
+#if HE36_DETAILED_PERF_TIMING
 extern he36_scan_timings_t g_he36_scan_timings;
+#endif
 
 #endif

@@ -34,6 +34,10 @@ extern const uint8_t he36_scan_channels[HE36_COLUMN_COUNT];
 /* The same slots as (port, pin), so the mapping can be printed and tested. */
 extern const he36_pin_ref_t he36_scan_pins[HE36_COLUMN_COUNT];
 
+/* Canonical active-low bank pins, in bank order. Used by both the public
+ * wiring descriptor and the scanner's flash-resident GPIO table. */
+#define HE36_BANK_PIN_ROWS(X) X(C, 13u) X(C, 14u) X(B, 10u)
+
 /* Bank enable pins, index = bank number: PC13, PC14, PB10. */
 extern const he36_pin_ref_t he36_bank_pins[HE36_BANK_COUNT];
 

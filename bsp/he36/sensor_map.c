@@ -19,9 +19,13 @@ const he36_pin_ref_t he36_scan_pins[HE36_COLUMN_COUNT] = {
 
 /* Bank enables: PC13 (bank 0), PC14 (bank 1), PB10 (bank 2), active low. */
 const he36_pin_ref_t he36_bank_pins[HE36_BANK_COUNT] = {
-    { 'C', 13u },
-    { 'C', 14u },
-    { 'B', 10u },
+#define BANK_PORT_B 'B'
+#define BANK_PORT_C 'C'
+#define BANK_PIN(port, pin) {BANK_PORT_##port, pin},
+    HE36_BANK_PIN_ROWS(BANK_PIN)
+#undef BANK_PIN
+#undef BANK_PORT_C
+#undef BANK_PORT_B
 };
 
 const uint8_t he36_bank_select_code[HE36_BANK_COUNT] = { 1u, 2u, 4u };
