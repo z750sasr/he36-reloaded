@@ -115,12 +115,18 @@ int he36_led_finalize(he36_led_rgb_t *out, const he36_led_rgb_t *colors,
 
 static void encode_spi_byte(uint8_t out[4], uint8_t value)
 {
-    uint32_t acc = 0u;
-    for (int bit = 7; bit >= 0; bit--) {
-        acc = (acc << 4) | ((value & (1u << bit)) ? 0xEu : 0x8u);
-    }
-    out[0] = (uint8_t)(acc >> 24); out[1] = (uint8_t)(acc >> 16);
-    out[2] = (uint8_t)(acc >> 8); out[3] = (uint8_t)acc;
+    static const uint16_t symbols[16] = {
+        0x8888u, 0x888Eu, 0x88E8u, 0x88EEu,
+        0x8E88u, 0x8E8Eu, 0x8EE8u, 0x8EEEu,
+        0xE888u, 0xE88Eu, 0xE8E8u, 0xE8EEu,
+        0xEE88u, 0xEE8Eu, 0xEEE8u, 0xEEEEu
+    };
+    const uint16_t upper = symbols[value >> 4];
+    const uint16_t lower = symbols[value & 0x0Fu];
+    out[0] = (uint8_t)(upper >> 8);
+    out[1] = (uint8_t)upper;
+    out[2] = (uint8_t)(lower >> 8);
+    out[3] = (uint8_t)lower;
 }
 
 #ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT

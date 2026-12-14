@@ -147,7 +147,7 @@ int he36_led_set_cap_step(unsigned zone, unsigned step)
 static he36_tim_regs_t *bar_timer(void) { return HE36_TIM3; }
 static he36_dma_channel_regs_t *bar_dma(void) { return HE36_DMA1_CH3; }
 static volatile uint16_t *bar_compare(void) { return &HE36_TIM3->CH2CVR; }
-static unsigned pixels(unsigned z) { return z == HE36_LED_KEYS ? HE36_LED_KEY_PIXELS : HE36_LED_BAR_PIXELS; }
+static unsigned pixels(unsigned z) { return z == HE36_LED_KEYS ? HE36_LED_KEY_COUNT : HE36_LED_BAR_PIXELS; }
 
 static const uint16_t key_spi_mode = HE36_SPI_CTLR1_BR_DIV32 | HE36_SPI_CTLR1_MSTR |
     HE36_SPI_CTLR1_SSM | HE36_SPI_CTLR1_SSI | HE36_SPI_CTLR1_SPE;
@@ -175,6 +175,12 @@ void he36_led_init(void)
 {
     s_ready = 0u;
     s_power = 0u;
+    /* The encoder never touches the explicit black tail. Initialize its
+     * waveform even when reinitializing the transport. */
+    for (unsigned i = HE36_LED_KEY_COUNT * HE36_LED_SPI_BYTES_PER_PIXEL;
+         i < sizeof(s_key_dma); ++i) {
+        s_key_dma[i] = 0x88u;
+    }
     HE36_RCC->APB2PCENR |= HE36_RCC_APB2_AFIOEN | HE36_RCC_APB2_GPIOAEN |
         HE36_RCC_APB2_GPIOBEN | HE36_RCC_APB2_SPI1EN;
     HE36_RCC->APB1PCENR |= HE36_RCC_APB1_TIM3EN | HE36_RCC_APB1_SPI2EN;
@@ -698,10 +704,6 @@ void he36_led_poll(void)
             ++stats->started;
 #endif
             if (z == HE36_LED_KEYS) {
-                /* Four explicit black pixels protect against unverified tail LEDs. */
-                for (unsigned b = 0u; b < 4u * HE36_LED_SPI_BYTES_PER_PIXEL; b++) {
-                    s_key_dma[HE36_LED_KEY_COUNT * HE36_LED_SPI_BYTES_PER_PIXEL + b] = 0x88u;
-                }
                 start_keys();
             } else {
                 s_bar_dma[HE36_LED_BAR_PIXELS * 24u] = 0u;

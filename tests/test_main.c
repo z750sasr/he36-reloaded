@@ -3,9 +3,12 @@
 int g_he36_checks = 0;
 int g_he36_failures = 0;
 
+void test_libc_min(void);
+
 int main(void)
 {
     test_clock_plan();
+    test_libc_min();
     test_adc_timing();
     test_adc_sequence();
     test_adc_transaction();

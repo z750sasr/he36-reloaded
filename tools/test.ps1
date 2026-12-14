@@ -12,12 +12,16 @@
 param(
     [string]$Python = "python",
     [string]$BuildDir = "build-tests",
+    [string]$LibhmkDir,
+    [string]$TinyUsbDir,
     [string]$FoundationApp
 )
 
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
-$libhmk = [System.IO.Path]::GetFullPath((Join-Path $root "../libhmk"))
+$libhmk = if ($LibhmkDir) { (Resolve-Path -LiteralPath $LibhmkDir).ProviderPath } else {
+    [System.IO.Path]::GetFullPath((Join-Path $root "../libhmk"))
+}
 
 Push-Location $root
 try {
@@ -55,6 +59,7 @@ try {
         "src/app/he36_keydiag.c",
         "src/app/he36_keylogic.c",
         "tests/test_main.c",
+        "tests/test_libc_min.c",
         "tests/test_clock_plan.c",
         "tests/test_crc32.c",
         "tests/test_mailbox.c",
@@ -178,7 +183,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "RGB recovery tests failed" }
 
     $inputExe = Join-Path $BuildDir "he36_input_ownership_tests.exe"
-    $tinyusb = Join-Path $root "../he36_reloaded-deps/tinyusb/src"
+    $tinyusb = if ($TinyUsbDir) { Join-Path (Resolve-Path -LiteralPath $TinyUsbDir).ProviderPath "src" } else {
+        Join-Path $root "../he36_reloaded-deps/tinyusb/src"
+    }
     & $Python -m ziglang cc -std=gnu11 -mno-ms-bitfields -O1 -Wall -Wextra -Werror -Wno-unused-parameter `
         -DHE36_LIBHMK=1 -DHE36_RGB_EFFECTS=1 -DHE36_FOUNDATION_APP=1 `
         -DBOARD_USB_FS=1 -DBOARD_USB_HS=1 -DCFG_TUSB_MCU=OPT_MCU_CH32V307 -Iport/libhmk/include -Isrc/usb `
