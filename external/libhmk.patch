@@ -256,7 +256,7 @@ index b5f34e7..1df27e8 100644
 +bool layout_calibration_key_owned(unsigned key);
 +#endif
 diff --git a/include/lib/usqrt.h b/include/lib/usqrt.h
-index e631a42..7a41501 100644
+index e631a42..763d1e3 100644
 --- a/include/lib/usqrt.h
 +++ b/include/lib/usqrt.h
 @@ -22,7 +22,7 @@
@@ -268,6 +268,34 @@ index e631a42..7a41501 100644
    uint16_t t, g = 0;
  
  #define USQRT16_STEP(n)                                                        \
+@@ -48,7 +48,7 @@ static uint16_t usqrt16(uint16_t x) {
+   return g;
+ }
+ 
+-static uint32_t usqrt32(uint32_t x) {
++static inline uint32_t usqrt32(uint32_t x) {
+   uint32_t t, g = 0;
+ 
+ #define USQRT32_STEP(n)                                                        \
+@@ -81,3 +81,18 @@ static uint32_t usqrt32(uint32_t x) {
+ 
+   return g;
+ }
++
++
++/* Floor of sqrt(x) for the 17-bit squared magnitude of two 8-bit axes. */
++static inline uint16_t usqrt17(uint32_t x) {
++  uint32_t root = 0;
++  for (uint32_t bit = 1u << 16; bit != 0; bit >>= 2) {
++    const uint32_t trial = root + bit;
++    root >>= 1;
++    if (x >= trial) {
++      x -= trial;
++      root += bit;
++    }
++  }
++  return (uint16_t)root;
++}
 diff --git a/include/matrix.h b/include/matrix.h
 index 1b1052a..cfa0e3d 100644
 --- a/include/matrix.h
@@ -3081,7 +3109,7 @@ index d957daf..09f41ee 100644
  
    return desc_other_speed_config;
 diff --git a/src/xinput.c b/src/xinput.c
-index f4420e6..847b2d1 100644
+index f4420e6..f509ede 100644
 --- a/src/xinput.c
 +++ b/src/xinput.c
 @@ -22,6 +22,9 @@
@@ -3134,7 +3162,7 @@ index f4420e6..847b2d1 100644
    *is_key_end_deadzone = (value > curve[3][0]);
    if (*is_key_end_deadzone)
      // Key end deadzone
-@@ -105,150 +126,169 @@ static uint8_t endpoint_out;
+@@ -105,150 +126,190 @@ static uint8_t endpoint_out;
  // We track key press states independently of the layout module in case
  // layout processing is disabled for some keys.
  static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
@@ -3207,14 +3235,7 @@ index f4420e6..847b2d1 100644
 -    // Finally, update the key state
 -    bitmap_set(key_press_states, key, k->is_pressed);
 -    break;
-+  if (!pressed) {
-+    if (active_buttons[key] != GP_BUTTON_NONE)
-+      active_buttons[key] = GP_BUTTON_NONE;
-+  } else if (gamepad_layer && !was_pressed &&
-+             mapped >= GP_BUTTON_A && mapped <= GP_BUTTON_RB) {
-+    /* A digital owner keeps its press-time button across layer changes. */
-+    active_buttons[key] = mapped;
-   }
+-  }
 -  case GP_BUTTON_LS_UP ... GP_BUTTON_RT: {
 -    // Update the maximum analog value for the analog button
 -    ANALOG_STATE(keycode) = M_MAX(ANALOG_STATE(keycode), k->distance);
@@ -3223,8 +3244,21 @@ index f4420e6..847b2d1 100644
 -  default: {
 -    break;
 -  }
--  }
--}
++  if (!pressed) {
++    if (active_buttons[key] != GP_BUTTON_NONE)
++      active_buttons[key] = GP_BUTTON_NONE;
++  } else if (gamepad_layer && !was_pressed &&
++             mapped >= GP_BUTTON_A && mapped <= GP_BUTTON_RB) {
++    /* A digital owner keeps its press-time button across layer changes. */
++    active_buttons[key] = mapped;
+   }
++
++  /* Recompute the logical buttons as an OR over all physical owners. */
++  report.buttons |= keycode_to_bm[active_buttons[key]];
++
++  if (gamepad_layer && mapped >= GP_BUTTON_LS_UP && mapped <= GP_BUTTON_RT)
++    ANALOG_STATE(mapped) = M_MAX(ANALOG_STATE(mapped), k->distance);
+ }
  
 -void xinput_task(void) {
 -  static xinput_report_t last_report = {.report_size = sizeof(xinput_report_t)};
@@ -3253,47 +3287,24 @@ index f4420e6..847b2d1 100644
 -      joystick_states[i] =
 -          abs((int16_t)ANALOG_STATE(pos_axis) - ANALOG_STATE(neg_axis));
 -  }
-+  /* Recompute the logical buttons as an OR over all physical owners. */
-+  report.buttons |= keycode_to_bm[active_buttons[key]];
++static unsigned axis_magnitude(uint8_t neg, uint8_t pos, bool snappy) {
++  return snappy ? M_MAX(neg, pos) : (unsigned)abs((int)pos - neg);
++}
  
 -  // Apply the analog curve to joystick states
 -  for (uint32_t i = 0; i < 2; i++) {
 -    uint16_t *state = &joystick_states[i * 2];
-+  if (gamepad_layer && mapped >= GP_BUTTON_LS_UP && mapped <= GP_BUTTON_RT)
-+    ANALOG_STATE(mapped) = M_MAX(ANALOG_STATE(mapped), k->distance);
-+}
- 
+-
 -    uint32_t x = state[0], y = state[1];
 -    const uint32_t magnitude = usqrt32(x * x + y * y);
 -    if (magnitude == 0)
 -      // If magnitude is zero, skip analog curve processing
 -      continue;
-+static unsigned axis_magnitude(uint8_t neg, uint8_t pos, bool snappy) {
-+  return snappy ? M_MAX(neg, pos) : (unsigned)abs((int)pos - neg);
-+}
- 
+-
 -    // Calculate the maximum magnitude for the joystick vector
-+static void prepare_stick(unsigned stick, const gamepad_options_t *options) {
-+  const unsigned i = stick * 2;
-+  const uint8_t nx = ANALOG_STATE(joystick_axes[i][0]);
-+  const uint8_t px = ANALOG_STATE(joystick_axes[i][1]);
-+  const uint8_t ny = ANALOG_STATE(joystick_axes[i + 1][0]);
-+  const uint8_t py = ANALOG_STATE(joystick_axes[i + 1][1]);
-+  uint32_t x = axis_magnitude(nx, px, options->snappy_joystick);
-+  uint32_t y = axis_magnitude(ny, py, options->snappy_joystick);
-+  bool end;
-+  if (!x || !y) {
-+    /* A cardinal vector has maximum magnitude 255. Circular conversion
-+     * multiplies its nonzero axis by sqrt(255^2) / 255, exactly one. */
-+    if (x)
-+      x = apply_analog_curve(x, &end, options->analog_curve);
-+    else if (y)
-+      y = apply_analog_curve(y, &end, options->analog_curve);
-+  } else {
-+    const uint32_t magnitude = usqrt32(x * x + y * y);
-     const uint32_t max_x = x > y ? 255 : x * 255 / y;
-     const uint32_t max_y = y > x ? 255 : y * 255 / x;
-     const uint32_t max_magnitude = usqrt32(max_x * max_x + max_y * max_y);
+-    const uint32_t max_x = x > y ? 255 : x * 255 / y;
+-    const uint32_t max_y = y > x ? 255 : y * 255 / x;
+-    const uint32_t max_magnitude = usqrt32(max_x * max_x + max_y * max_y);
 -    // Apply the analog curve to the joystick magnitude. The magnitude is
 -    // scaled to [0, 255] range.
 -    const uint32_t new_magnitude = apply_analog_curve(
@@ -3311,6 +3322,48 @@ index f4420e6..847b2d1 100644
 -      // approximation errors.
 -      x = max_x * new_magnitude / 255;
 -      y = max_y * new_magnitude / 255;
++static void prepare_stick(unsigned stick, const gamepad_options_t *options) {
++  const unsigned i = stick * 2;
++  const uint8_t nx = ANALOG_STATE(joystick_axes[i][0]);
++  const uint8_t px = ANALOG_STATE(joystick_axes[i][1]);
++  const uint8_t ny = ANALOG_STATE(joystick_axes[i + 1][0]);
++  const uint8_t py = ANALOG_STATE(joystick_axes[i + 1][1]);
++  uint32_t x = axis_magnitude(nx, px, options->snappy_joystick);
++  uint32_t y = axis_magnitude(ny, py, options->snappy_joystick);
++  bool end;
++  if (!x || !y) {
++    /* A cardinal vector has maximum magnitude 255. Circular conversion
++     * multiplies its nonzero axis by sqrt(255^2) / 255, exactly one. */
++    if (x)
++      x = apply_analog_curve(x, &end, options->analog_curve);
++    else if (y)
++      y = apply_analog_curve(y, &end, options->analog_curve);
++  } else {
++    /* One normalized coordinate is 255. Index by the other coordinate. */
++    static const uint16_t normalized_magnitude[256] = {
++      255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
++      255, 255, 255, 255, 255, 255, 255, 256, 256, 256, 256, 256, 256, 256, 256, 256,
++      257, 257, 257, 257, 257, 257, 257, 257, 258, 258, 258, 258, 258, 258, 259, 259,
++      259, 259, 259, 260, 260, 260, 260, 260, 261, 261, 261, 261, 261, 262, 262, 262,
++      262, 263, 263, 263, 263, 264, 264, 264, 264, 265, 265, 265, 266, 266, 266, 266,
++      267, 267, 267, 268, 268, 268, 269, 269, 269, 270, 270, 270, 271, 271, 271, 272,
++      272, 272, 273, 273, 273, 274, 274, 275, 275, 275, 276, 276, 276, 277, 277, 278,
++      278, 278, 279, 279, 280, 280, 280, 281, 281, 282, 282, 283, 283, 283, 284, 284,
++      285, 285, 286, 286, 287, 287, 288, 288, 289, 289, 289, 290, 290, 291, 291, 292,
++      292, 293, 293, 294, 294, 295, 295, 296, 296, 297, 297, 298, 298, 299, 299, 300,
++      301, 301, 302, 302, 303, 303, 304, 304, 305, 305, 306, 307, 307, 308, 308, 309,
++      309, 310, 310, 311, 312, 312, 313, 313, 314, 315, 315, 316, 316, 317, 318, 318,
++      319, 319, 320, 321, 321, 322, 322, 323, 324, 324, 325, 325, 326, 327, 327, 328,
++      329, 329, 330, 330, 331, 332, 332, 333, 334, 334, 335, 336, 336, 337, 338, 338,
++      339, 340, 340, 341, 342, 342, 343, 344, 344, 345, 346, 346, 347, 348, 348, 349,
++      350, 350, 351, 352, 352, 353, 354, 355, 355, 356, 357, 357, 358, 359, 359, 360,
++    };
++    const uint32_t magnitude = usqrt17(x * x + y * y);
++    const bool x_major = x > y;
++    const uint32_t ratio = x_major ? y * 255 / x : x * 255 / y;
++    const uint32_t max_x = x_major ? 255 : ratio;
++    const uint32_t max_y = x_major ? ratio : 255;
++    const uint32_t max_magnitude = normalized_magnitude[ratio];
 +    const uint8_t scaled = magnitude * 255 / max_magnitude;
 +    const uint32_t curved = apply_analog_curve(scaled, &end, options->analog_curve);
 +    x = end ? 255 : max_x * curved / 255;
@@ -3351,11 +3404,11 @@ index f4420e6..847b2d1 100644
 +    const unsigned base = stick * 4;
 +    if (sticks_changed || memcmp(analog_states + base, cached_analog + base, 4) != 0)
 +      prepare_stick(stick, options);
-   }
++  }
 +  if (base_changed) {
 +    memcpy(cached_curve, options->analog_curve, sizeof(cached_curve));
 +    cached_profile = eeconfig->current_profile;
-+  }
+   }
 +  memcpy(cached_analog, analog_states, sizeof(cached_analog));
 +  cached_square = options->square_joystick;
 +  cached_snappy = options->snappy_joystick;
@@ -3419,7 +3472,7 @@ index f4420e6..847b2d1 100644
  }
  
  //---------------------------------------------------------------------+
-@@ -257,7 +297,13 @@ void xinput_task(void) {
+@@ -257,7 +318,13 @@ void xinput_task(void) {
  
  static void xinput_driver_init(void) {}
  
@@ -3434,7 +3487,7 @@ index f4420e6..847b2d1 100644
  
  static uint16_t xinput_driver_open(uint8_t rhport,
                                     const tusb_desc_interface_t *desc_intf,
-@@ -270,6 +316,8 @@ static uint16_t xinput_driver_open(uint8_t rhport,
+@@ -270,6 +337,8 @@ static uint16_t xinput_driver_open(uint8_t rhport,
                                    &endpoint_out, &endpoint_in),
                0);
  
@@ -3443,7 +3496,7 @@ index f4420e6..847b2d1 100644
      return XINPUT_DESC_LEN;
    }
  
-@@ -285,6 +333,9 @@ xinput_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
+@@ -285,6 +354,9 @@ xinput_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
  static bool xinput_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
                                    xfer_result_t result,
                                    uint32_t xferred_bytes) {

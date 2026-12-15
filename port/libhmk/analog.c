@@ -530,10 +530,11 @@ void analog_task(void)
         he36_analog_scan();
     }
 #endif
+    uint32_t now = he36_millis();
 #ifdef HE36_PERSISTENT_SETTINGS
-    he36_settings_task();
+    if (he36_settings_task_at(now))
+        now = he36_millis();
 #endif
-    const uint32_t now = he36_millis();
     /* The application requests an 8-second watchdog. Reuse the foreground
      * timestamp and keep the feed window small relative to the active reload. */
     static uint32_t last_feed_ms;

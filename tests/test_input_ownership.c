@@ -608,6 +608,8 @@ int main(void)
     test_shared_hid();
     test_single_usage_reports();
     test_gamepad();
+    for (uint32_t n = 0; n <= 130050u; ++n)
+        assert(usqrt17(n) == usqrt32(n));
     test_gamepad_analog();
     test_press_time_binding();
     test_virtual_inputs();

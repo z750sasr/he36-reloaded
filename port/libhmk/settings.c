@@ -131,20 +131,27 @@ void he36_settings_config_changed(uint32_t offset, uint32_t length)
 
 void he36_settings_task(void)
 {
+    (void)he36_settings_task_at(he36_millis());
+}
+
+bool he36_settings_task_at(uint32_t now)
+{
 #ifdef HE36_USB_REMOTE_WAKEUP
     if (he36_usb_flash_deferred())
-        return;
+        return false;
 #endif
     static uint32_t last_page_end;
     static bool page_gap_pending = true;
 #ifdef HE36_PER_KEY_CALIBRATION
-    he36_cal_tick(he36_millis());
+    he36_cal_tick(now);
+#else
+    (void)now;
 #endif
     /* Read the microsecond clock only during the minimum inter-page gap.
      * Calibration's millisecond clock still advances on every eligible pass. */
     if (page_gap_pending) {
         if ((uint32_t)((uint32_t)he36_micros() - last_page_end) < 2000u)
-            return;
+            return false;
         page_gap_pending = false;
     }
     if (he36_settings_journal_status() == HE36_SETTINGS_BUSY &&
@@ -166,6 +173,7 @@ void he36_settings_task(void)
 #ifdef HE36_PER_KEY_CALIBRATION
         he36_cal_pause_observations();
 #endif
+        return true;
     }
 #ifdef HE36_CALIBRATION_FLASH_WRITES
     else if (he36_settings_journal_status() != HE36_SETTINGS_BUSY &&
@@ -177,8 +185,10 @@ void he36_settings_task(void)
         he36_cal_pause_observations();
         last_page_end = (uint32_t)he36_micros();
         page_gap_pending = true;
+        return true;
     }
 #endif
+    return false;
 }
 
 #ifdef HE36_RGB_EFFECTS
