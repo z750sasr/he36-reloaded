@@ -306,6 +306,49 @@ static void fixture(void)
     he36_led_fill(red);
 }
 
+static void check_frozen_waveforms(void)
+{
+    for (unsigned i = 0u; i < HE36_LED_KEY_PIXELS; ++i) {
+        uint8_t expected[HE36_LED_SPI_BYTES_PER_PIXEL];
+        const he36_led_rgb_t color = i < HE36_LED_KEY_COUNT ? s_frozen[i] : black;
+        he36_led_encode_final_spi(expected, color, HE36_LED_KEY_ORDER);
+        assert(memcmp(expected, &s_key_dma[i * sizeof(expected)], sizeof(expected)) == 0);
+    }
+    for (unsigned i = 0u; i < HE36_LED_BAR_PIXELS; ++i) {
+        uint8_t expected[24];
+        he36_led_encode_final_pwm(expected, s_frozen[HE36_LED_KEY_COUNT + i],
+                                  HE36_LED_BAR_ORDER, HE36_LED_ONE_TICKS);
+        assert(memcmp(expected, &s_bar_dma[i * sizeof(expected)], sizeof(expected)) == 0);
+    }
+    assert(!s_bar_dma[HE36_LED_BAR_PIXELS * 24u]);
+    assert(!s_bar_dma[HE36_LED_BAR_PIXELS * 24u + 1u]);
+}
+
+static void frozen_waveforms(void)
+{
+    fixture();
+    he36_led_rgb_t colors[HE36_LED_KEY_COUNT];
+    for (unsigned i = 0u; i < HE36_LED_KEY_COUNT; ++i)
+        colors[i] = i % 3u == 2u ? blue : red;
+    he36_led_set_keys(colors, HE36_LED_KEY_COUNT);
+    he36_led_set_bar(colors, HE36_LED_BAR_COUNT);
+    he36_led_set_cap_step(HE36_LED_KEYS, 2u);
+    he36_led_set_cap_step(HE36_LED_BAR, 3u);
+    he36_led_set_caps_indicator(true, blue);
+    start_zone(HE36_LED_KEYS);
+    start_zone(HE36_LED_BAR);
+    check_frozen_waveforms();
+
+    poll(KEY_TE | BAR_TC);
+    assert(s_recovery[0].dma_error == 1u);
+    he36_led_set_caps_indicator(false, black);
+    he36_led_set_cap_step(HE36_LED_KEYS, 0u);
+    start_zone(HE36_LED_KEYS);
+    check_frozen_waveforms();
+    poll(KEY_TC);
+    assert(s_recovery[0].recovered == 1u);
+}
+
 static void idle_poll(void)
 {
     static void (*const request[])(void) = {he36_led_show_keys, he36_led_show_bar};
@@ -481,6 +524,7 @@ int main(void)
     fixture();
     test_brightness();
     idle_poll();
+    frozen_waveforms();
     deadlines();
     persistent_fault();
     channel_isolation();

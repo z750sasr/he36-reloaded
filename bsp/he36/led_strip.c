@@ -572,6 +572,13 @@ void he36_led_recovery_status(unsigned zone, uint32_t words[15])
 }
 #endif
 
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+static inline bool rgb_equal(he36_led_rgb_t a, he36_led_rgb_t b)
+{
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+#endif
+
 void he36_led_poll(void)
 {
     if (!s_ready) { return; }
@@ -669,8 +676,17 @@ void he36_led_poll(void)
         unsigned const p = s->pixel;
         he36_led_rgb_t color = {0u, 0u, 0u};
 #ifdef HE36_RGB_SMOOTH_30FPS
-        if (p < color_count(z))
-            color = s_frozen[first_color(z) + p];
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+        bool reuse = false;
+#endif
+        if (p < color_count(z)) {
+            const he36_led_rgb_t *pixel = &s_frozen[first_color(z) + p];
+            color = *pixel;
+#ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
+            /* The previous real pixel belongs to this same frozen frame. */
+            reuse = p > 0u && rgb_equal(color, pixel[-1]);
+#endif
+        }
 #else
         if (s_power && (z == HE36_LED_BAR || p < HE36_LED_KEY_COUNT)) {
             color = s_colors[p + (z == HE36_LED_BAR ? HE36_LED_KEY_COUNT : 0u)];
@@ -678,11 +694,18 @@ void he36_led_poll(void)
 #endif
 #ifdef HE36_RGB_BRIGHTNESS_EXPERIMENT
         if (z == HE36_LED_KEYS) {
-            he36_led_encode_final_spi(&s_key_dma[p * HE36_LED_SPI_BYTES_PER_PIXEL],
-                                      color, HE36_LED_KEY_ORDER);
+            uint8_t *const dst = &s_key_dma[p * HE36_LED_SPI_BYTES_PER_PIXEL];
+            if (reuse)
+                __builtin_memcpy(dst, dst - HE36_LED_SPI_BYTES_PER_PIXEL,
+                                 HE36_LED_SPI_BYTES_PER_PIXEL);
+            else
+                he36_led_encode_final_spi(dst, color, HE36_LED_KEY_ORDER);
         } else {
-            he36_led_encode_final_pwm(&s_bar_dma[p * 24u], color,
-                                      HE36_LED_BAR_ORDER, HE36_LED_ONE_TICKS);
+            uint8_t *const dst = &s_bar_dma[p * 24u];
+            if (reuse)
+                __builtin_memcpy(dst, dst - 24u, 24u);
+            else
+                he36_led_encode_final_pwm(dst, color, HE36_LED_BAR_ORDER, HE36_LED_ONE_TICKS);
         }
 #else
         if (z == HE36_LED_KEYS) {
