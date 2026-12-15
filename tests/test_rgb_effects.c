@@ -705,13 +705,16 @@ static void test_shared_frame_and_overlay(void)
     s_now = 300;
     const unsigned key_before = g_he36_rgb_frames[HE36_LED_KEYS].rendered;
     const unsigned bar_before = g_he36_rgb_frames[HE36_LED_BAR].rendered;
-    for (unsigned i = 0; i < HE36_LED_BAR_COUNT; ++i)
-        he36_led_config_task(profile, 0u);
+    he36_led_config_task(profile, 0u);
     assert(g_he36_rgb_frames[HE36_LED_KEYS].rendered == key_before);
     assert(g_he36_rgb_frames[HE36_LED_BAR].rendered == bar_before + 1u);
     s_now += 10u; /* The keyboard must still use the bar's original phase. */
-    for (unsigned i = 0; i < HE36_LED_KEY_COUNT; ++i)
+    for (unsigned i = 0u; i < 5u; ++i) {
         he36_led_config_task(profile, 0u);
+        assert(g_he36_rgb_frames[HE36_LED_KEYS].rendered == key_before);
+    }
+    he36_led_config_task(profile, 0u);
+    assert(g_he36_rgb_frames[HE36_LED_KEYS].rendered == key_before + 1u);
     for (unsigned i = 0; i < HE36_LED_KEY_COUNT; ++i)
         assert(memcmp(&s_keys[i], &s_bar[0], sizeof(s_keys[i])) == 0);
 

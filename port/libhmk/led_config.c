@@ -375,6 +375,9 @@ enum { RGB_KEYS, RGB_BAR, RGB_IDLE };
 #define RGB_FRAME_MS 25u
 #endif
 #define RGB_PRESS_TIMEOUT_MS 12000u
+#ifdef HE36_RGB_SMOOTH_30FPS
+#define HE36_RGB_UNIFORM_BATCH 6u
+#endif
 
 /* Approximate key centres in the same six-row layout as hmkconf. The sensor
  * index is only for lookup; chain order belongs to the LED transport. */
@@ -686,57 +689,63 @@ static void render_task(uint32_t now)
         return;
     }
     const unsigned i = s_render_index;
+    const unsigned count = zone == RGB_KEYS ? HE36_LED_KEY_COUNT : HE36_LED_BAR_COUNT;
     const he36_rgb_settings_t *effect = &s_palette.effects[s_active_profile][zone];
+    unsigned produced = 1u;
 #ifdef HE36_RGB_SMOOTH_30FPS
     if (s_uniform) {
-        s_frame[i] = s_uniform_color;
-    } else {
+        const unsigned remaining = count - i;
+        produced = remaining < HE36_RGB_UNIFORM_BATCH ? remaining : HE36_RGB_UNIFORM_BATCH;
+        for (unsigned j = 0u; j < produced; ++j)
+            s_frame[i + j] = s_uniform_color;
+    } else
 #endif
-    he36_rgb_pixel_t pixel = {
-        .index = (uint8_t)i,
-        .age = UINT16_MAX,
-        .origin_age = UINT16_MAX,
-    };
-    if (zone == RGB_KEYS) {
-        const uint8_t key = he36_led_key_order[i];
-        pixel.x = s_positions[key][0];
-        pixel.y = s_positions[key][1];
-        if (reactive_mode(keys)) {
-            pixel.held = s_pressed[key];
-            pixel.age = press_age(key, s_frame_ms);
-            pixel.origin_age = press_age(s_last_key, s_frame_ms);
-            if (pixel.origin_age != UINT16_MAX) {
-                pixel.origin_x = s_positions[s_last_key][0];
-                pixel.origin_y = s_positions[s_last_key][1];
+    {
+        he36_rgb_pixel_t pixel = {
+            .index = (uint8_t)i,
+            .age = UINT16_MAX,
+            .origin_age = UINT16_MAX,
+        };
+        if (zone == RGB_KEYS) {
+            const uint8_t key = he36_led_key_order[i];
+            pixel.x = s_positions[key][0];
+            pixel.y = s_positions[key][1];
+            if (reactive_mode(keys)) {
+                pixel.held = s_pressed[key];
+                pixel.age = press_age(key, s_frame_ms);
+                pixel.origin_age = press_age(s_last_key, s_frame_ms);
+                if (pixel.origin_age != UINT16_MAX) {
+                    pixel.origin_x = s_positions[s_last_key][0];
+                    pixel.origin_y = s_positions[s_last_key][1];
+                }
             }
+        } else {
+            pixel.x = (uint8_t)(255u * i / (HE36_LED_BAR_COUNT - 1u));
         }
-    } else {
-        pixel.x = (uint8_t)(255u * i / (HE36_LED_BAR_COUNT - 1u));
-    }
-    he36_led_rgb_t base = {0u, 0u, 0u};
-    if (zone == RGB_KEYS && keys == HE36_RGB_CUSTOM) {
-        base = key_color(s_active_profile, s_active_layer, he36_led_key_order[i]);
-    } else if (zone != RGB_KEYS || keys != HE36_RGB_OFF) {
+        he36_led_rgb_t base = {0u, 0u, 0u};
+        if (zone == RGB_KEYS && keys == HE36_RGB_CUSTOM) {
+            base = key_color(s_active_profile, s_active_layer, he36_led_key_order[i]);
+        } else if (zone != RGB_KEYS || keys != HE36_RGB_OFF) {
 #ifdef HE36_RGB_SMOOTH_30FPS
-        base = he36_rgb_effect(effect, &pixel, &s_prepared,
-            zone == RGB_KEYS && s_active_fx ? 100u : 100u - effect->dim);
+            base = he36_rgb_effect(effect, &pixel, &s_prepared,
+                zone == RGB_KEYS && s_active_fx ? 100u : 100u - effect->dim);
 #else
-        base = he36_rgb_effect(effect, &pixel, s_frame_ms);
+            base = he36_rgb_effect(effect, &pixel, s_frame_ms);
+#endif
+        }
+        if (zone == RGB_KEYS && s_active_fx) {
+            base = he36_rgb_fx(s_active_fx, he36_led_key_order[i], s_gauge_peak, base);
+        }
+#ifdef HE36_RGB_SMOOTH_30FPS
+        s_frame[i] = zone == RGB_KEYS && (keys == HE36_RGB_CUSTOM || s_active_fx)
+            ? set_brightness(base, effect->dim) : base;
+#else
+        s_frame[i] = set_brightness(base, effect->dim);
 #endif
     }
-    if (zone == RGB_KEYS && s_active_fx) {
-        base = he36_rgb_fx(s_active_fx, he36_led_key_order[i], s_gauge_peak, base);
-    }
-#ifdef HE36_RGB_SMOOTH_30FPS
-    s_frame[i] = zone == RGB_KEYS && (keys == HE36_RGB_CUSTOM || s_active_fx)
-        ? set_brightness(base, effect->dim) : base;
-    }
-#else
-    s_frame[i] = set_brightness(base, effect->dim);
-#endif
 
-    /* One pixel per call. DMA encoding also yields between pixels. */
-    if (++s_render_index == (zone == RGB_KEYS ? HE36_LED_KEY_COUNT : HE36_LED_BAR_COUNT)) {
+    s_render_index += produced;
+    if (s_render_index == count) {
         if (zone == RGB_KEYS) {
             he36_led_set_keys(s_frame, HE36_LED_KEY_COUNT);
             he36_led_show_keys();
