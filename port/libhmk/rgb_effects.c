@@ -89,6 +89,11 @@ static RGB_CODE unsigned heading(unsigned x, unsigned y)
     return x < 128u ? 128u - angle : angle;
 }
 
+static inline __attribute__((always_inline)) unsigned pixel_heading(const he36_rgb_pixel_t *pixel)
+{
+    return pixel->heading_valid ? pixel->heading : heading(pixel->x, pixel->y);
+}
+
 #ifdef HE36_RGB_SMOOTH_30FPS
 /* 256 phase bins per cycle. Store the rising half and mirror it at the peak. */
 static const RGB_DATA uint16_t s_cosine[] = {
@@ -193,10 +198,10 @@ RGB_CODE he36_led_rgb_t he36_rgb_effect(const he36_rgb_settings_t *settings,
         light = triangle(motion - (distance(x, 128u) + 255u - y));
         break;
     case HE36_RGB_GALAXY:
-        light = triangle(motion - 2u * heading(x, y) - distance(x, 128u));
+        light = triangle(motion - 2u * pixel_heading(pixel) - distance(x, 128u));
         break;
     case HE36_RGB_ROTATION:
-        light = peak(distance((motion - heading(x, y) + 128u) & 255u, 128u), 70u);
+        light = peak(distance((motion - pixel_heading(pixel) + 128u) & 255u, 128u), 70u);
         break;
     case HE36_RGB_TIDE:
         light = peak(distance(y, triangle(motion / 2u + x / 3u)), 120u);

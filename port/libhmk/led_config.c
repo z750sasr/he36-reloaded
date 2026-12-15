@@ -18,6 +18,7 @@
 
 #ifdef HE36_RGB_EFFECTS
 #include "he36_platform.h"
+#include "he36_rgb_geometry.h"
 #include "matrix.h"
 #ifdef HE36_PER_KEY_CALIBRATION
 #include "he36_calibration.h"
@@ -379,16 +380,6 @@ enum { RGB_KEYS, RGB_BAR, RGB_IDLE };
 #define HE36_RGB_UNIFORM_BATCH 6u
 #endif
 
-/* Approximate key centres in the same six-row layout as hmkconf. The sensor
- * index is only for lookup; chain order belongs to the LED transport. */
-static const uint8_t s_positions[HE36_LED_KEY_COUNT][2] = {
-    {17, 0},   {52, 51},  {87, 51},  {122, 51}, {157, 51}, {192, 51},
-    {227, 51}, {26, 102}, {70, 102}, {105, 102},{140, 102},{175, 102},
-    {210, 102},{31, 153}, {79, 153}, {114, 153},{149, 153},{184, 153},
-    {219, 153},{39, 204}, {96, 204}, {131, 204},{166, 204},{201, 204},
-    {236, 204},{22, 255}, {66, 255}, {109, 255},{179, 255},{17, 51},
-    {52, 0},   {87, 0},   {122, 0},  {157, 0},  {192, 0},  {227, 0},
-};
 static he36_led_rgb_t s_frame[HE36_LED_KEY_COUNT];
 static uint8_t s_render_zone = RGB_IDLE;
 static uint8_t s_render_index;
@@ -705,22 +696,26 @@ static void render_task(uint32_t now)
             .index = (uint8_t)i,
             .age = UINT16_MAX,
             .origin_age = UINT16_MAX,
+            .heading_valid = true,
         };
         if (zone == RGB_KEYS) {
             const uint8_t key = he36_led_key_order[i];
-            pixel.x = s_positions[key][0];
-            pixel.y = s_positions[key][1];
+            const he36_rgb_position_t *position = &he36_rgb_key_positions[key];
+            pixel.x = position->x;
+            pixel.y = position->y;
+            pixel.heading = position->heading;
             if (reactive_mode(keys)) {
                 pixel.held = s_pressed[key];
                 pixel.age = press_age(key, s_frame_ms);
                 pixel.origin_age = press_age(s_last_key, s_frame_ms);
                 if (pixel.origin_age != UINT16_MAX) {
-                    pixel.origin_x = s_positions[s_last_key][0];
-                    pixel.origin_y = s_positions[s_last_key][1];
+                    pixel.origin_x = he36_rgb_key_positions[s_last_key].x;
+                    pixel.origin_y = he36_rgb_key_positions[s_last_key].y;
                 }
             }
         } else {
-            pixel.x = (uint8_t)(255u * i / (HE36_LED_BAR_COUNT - 1u));
+            pixel.x = he36_rgb_bar_positions[i].x;
+            pixel.heading = he36_rgb_bar_positions[i].heading;
         }
         he36_led_rgb_t base = {0u, 0u, 0u};
         if (zone == RGB_KEYS && keys == HE36_RGB_CUSTOM) {

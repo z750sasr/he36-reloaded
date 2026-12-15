@@ -66,6 +66,8 @@ typedef struct {
     uint16_t age;           /* Milliseconds since this key's last press */
     uint8_t origin_x, origin_y;
     uint16_t origin_age;    /* Milliseconds since the latest press in the zone */
+    uint8_t heading;
+    bool heading_valid;
 } he36_rgb_pixel_t;
 
 #ifdef HE36_RGB_SMOOTH_30FPS

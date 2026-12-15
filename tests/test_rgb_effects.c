@@ -8,6 +8,7 @@
 #include "he36_adc.h"
 #include "he36_led_config.h"
 #include "he36_led_map.h"
+#include "he36_rgb_geometry.h"
 #include "he36_platform.h"
 #include "he36_settings.h"
 #include "he36_settings_journal.h"
@@ -228,6 +229,42 @@ static void test_renderer(void)
     pixel.x += 120u;
     const he36_led_rgb_t rainbow_2 = render_effect(&effect, &pixel, 100u);
     assert(memcmp(&rainbow, &rainbow_2, sizeof(rainbow)) != 0);
+}
+
+static void test_precomputed_geometry(void)
+{
+    const he36_rgb_position_t modulo_edge = {255u, 127u, 0u}; /* Original heading is 256. */
+    for (unsigned chain = 0u; chain <= HE36_LED_KEY_COUNT + HE36_LED_BAR_COUNT; ++chain) {
+        const he36_rgb_position_t *position = chain < HE36_LED_KEY_COUNT
+            ? &he36_rgb_key_positions[he36_led_key_order[chain]]
+            : chain < HE36_LED_KEY_COUNT + HE36_LED_BAR_COUNT
+                ? &he36_rgb_bar_positions[chain - HE36_LED_KEY_COUNT] : &modulo_edge;
+        he36_rgb_pixel_t reference = {.x = position->x, .y = position->y, .index = chain};
+        he36_rgb_pixel_t optimized = reference;
+        optimized.heading = position->heading;
+        optimized.heading_valid = true;
+        he36_rgb_settings_t effect = {.speed = 3u, .color = {32u, 21u, 8u}};
+        for (effect.mode = HE36_RGB_GALAXY; effect.mode <= HE36_RGB_ROTATION; ++effect.mode) {
+            for (effect.flags = 0u; effect.flags <= (HE36_RGB_REVERSE | HE36_RGB_RAINBOW);
+                 ++effect.flags) {
+                for (uint32_t phase = 0u; phase < 256u; ++phase) {
+#ifdef HE36_RGB_SMOOTH_30FPS
+                    const he36_rgb_frame_t frame = {.time = phase,
+                        .motion = effect.flags & HE36_RGB_REVERSE ? 0u - phase : phase};
+                    for (unsigned level = 0u; level <= 100u; ++level) {
+                        const he36_led_rgb_t a = he36_rgb_effect(&effect, &reference, &frame, level);
+                        const he36_led_rgb_t b = he36_rgb_effect(&effect, &optimized, &frame, level);
+                        assert(memcmp(&a, &b, sizeof(a)) == 0);
+                    }
+#else
+                    const he36_led_rgb_t a = render_effect(&effect, &reference, phase * 25u);
+                    const he36_led_rgb_t b = render_effect(&effect, &optimized, phase * 25u);
+                    assert(memcmp(&a, &b, sizeof(a)) == 0);
+#endif
+                }
+            }
+        }
+    }
 }
 
 static void render(uint8_t profile, uint8_t layer)
@@ -995,6 +1032,7 @@ int main(void)
 {
     test_install();
     test_renderer();
+    test_precomputed_geometry();
     test_depth_overlays();
     test_adc_window();
     test_profile();
