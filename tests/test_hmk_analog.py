@@ -115,6 +115,15 @@ class AnalogProtocolTests(unittest.TestCase):
         self.assertFalse(decoded["raw_only"])
         self.assertTrue(decoded["fast_scan"])
         self.assertTrue(decoded["scan_counters_enabled"])
+        self.assertTrue(decoded["scan_poll_profiling_available"])
+
+        reply[63] = 3
+        disabled = analog.decode_scan_diagnostics_reply(bytes(reply))
+        self.assertTrue(disabled["scan_counters_enabled"])
+        self.assertFalse(disabled["scan_poll_profiling_available"])
+        self.assertIsNone(disabled["counters"]["polls"])
+        self.assertIsNone(disabled["counters"]["max_poll_gap_ticks"])
+        self.assertEqual(disabled["counters"]["accepted_banks"], 105)
 
         reply[1] = 2
         with self.assertRaisesRegex(ValueError, "unsupported scan diagnostics version"):
@@ -176,6 +185,41 @@ class AnalogProtocolTests(unittest.TestCase):
             self.assertEqual(timing["window_count"], 0)
             self.assertIsNone(timing["window_mean_ticks"])
             self.assertIsNone(timing["boot_max_ticks"])
+
+    def test_usb_perf_falls_back_to_status_v1(self):
+        class StatusV1Device:
+            tick = 0
+
+            def ask_command(self, request):
+                if request[0] == analog.COMMAND_USB_STATUS:
+                    page, version = request[2:4]
+                    if version == 2:
+                        if page != 3:
+                            raise AssertionError("unexpected extended status page")
+                        return bytes([request[0], 1, 1, page, 3]) + bytes(59)
+                    words = [0] * 14
+                    if page == 1:
+                        words[3] = self.tick // 18_000_000
+                    return bytes([request[0], 0, 1, page, 3, 0, 0, 0]) + struct.pack("<14I", *words)
+                if request[0] != analog.COMMAND_SCAN_TELEMETRY:
+                    raise AssertionError("unexpected scan command")
+                page = request[1]
+                words = [0] * 15
+                if page == 0:
+                    words[13] = 18_000_000
+                else:
+                    words[0] = self.tick
+                    words[2] = words[5] = self.tick // 2250
+                    self.tick += 18_000_000
+                return bytes([request[0], 1, page, 0]) + struct.pack("<15I", *words)
+
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(analog.time, "sleep"):
+            analog.command_usb_perf(StatusV1Device(), SimpleNamespace(baseline=False, seconds=1))
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["usb_performance_timing_available"])
+        self.assertEqual(result["processed_matrix_hz"], 8_000)
+        self.assertEqual(result["keyboard_completed"], 1)
 
     def test_request_is_read_only_analog_command(self):
         packet = analog.analog_request(21)

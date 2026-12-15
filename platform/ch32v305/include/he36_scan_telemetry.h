@@ -7,6 +7,10 @@
 #define HE36_DETAILED_PERF_TIMING 1
 #endif
 
+#ifndef HE36_SCAN_POLL_PROFILING
+#define HE36_SCAN_POLL_PROFILING 1
+#endif
+
 typedef struct {
     uint32_t count;
     uint32_t total;

@@ -49,9 +49,11 @@ he36_scan_timings_t g_he36_scan_timings;
 #endif
 static uint32_t s_diag_last_bank_at;
 static int s_diag_have_bank;
-static uint32_t s_diag_last_poll_at;
 static uint32_t s_diag_bank_passes;
+#if HE36_SCAN_POLL_PROFILING
+static uint32_t s_diag_last_poll_at;
 static int s_diag_have_poll;
+#endif
 #endif
 static uint16_t s_settle_us;
 #if !defined(HE36_FAST_SCAN) && !defined(HE36_ADC_TIMER_TRIGGERED)
@@ -517,9 +519,11 @@ int he36_sensor_init(uint8_t adc_sample_code, uint16_t settle_us)
     g_he36_scan_timings = (he36_scan_timings_t){0};
 #endif
     s_diag_have_bank = 0;
-    s_diag_last_poll_at = 0u;
     s_diag_bank_passes = 0u;
+#if HE36_SCAN_POLL_PROFILING
+    s_diag_last_poll_at = 0u;
     s_diag_have_poll = 0;
+#endif
 #endif
 
     /* Bank enables: push-pull outputs, all inactive before anything else. */
@@ -844,8 +848,10 @@ static int sensor_poll(void)
 
 int he36_sensor_poll(void)
 {
-#ifdef HE36_SCAN_DIAGNOSTICS
+#if defined(HE36_ADC_DMA_IRQ_SCAN) || (defined(HE36_SCAN_DIAGNOSTICS) && HE36_SCAN_POLL_PROFILING)
     const uint32_t now = scan_now();
+#endif
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_SCAN_POLL_PROFILING
     g_he36_scan_perf.polls++;
     if (s_diag_have_poll) {
         const uint32_t gap = now - s_diag_last_poll_at;

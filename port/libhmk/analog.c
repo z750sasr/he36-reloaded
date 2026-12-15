@@ -127,7 +127,10 @@ void he36_scan_diagnostics_command(uint8_t response[64])
     response[62] = 1u;
 #endif
 #ifdef HE36_SCAN_DIAGNOSTICS
-    response[63] = 1u;
+    response[63] = 1u; /* Bit 0: essential counters, as on existing firmware. */
+#if !HE36_SCAN_POLL_PROFILING
+    response[63] |= 2u; /* Bit 1: polling counters and gaps are unavailable. */
+#endif
 #endif
     /* Saved tuning is returned separately by the read-only 0x9E query. */
 }

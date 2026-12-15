@@ -151,7 +151,11 @@ def decode_scan_diagnostics_reply(reply: bytes) -> dict:
     active["counters"] = dict(zip(SCAN_COUNTER_NAMES, values))
     active["raw_only"] = bool(reply[61])
     active["fast_scan"] = bool(reply[62])
-    active["scan_counters_enabled"] = bool(reply[63])
+    active["scan_counters_enabled"] = bool(reply[63] & 1)
+    active["scan_poll_profiling_available"] = (reply[63] & 3) == 1
+    if not active["scan_poll_profiling_available"]:
+        active["counters"]["polls"] = None
+        active["counters"]["max_poll_gap_ticks"] = None
     return active
 
 
@@ -494,9 +498,17 @@ def command_usb_perf(dev, args) -> int:
         return decode_telemetry_reply(dev.ask_command(request), page)
 
     def snapshot():
-        return (usb(1), usb(2), {} if args.baseline else
-                {page: usb(page, 2) for page in range(3, 8)}, scan(1))
+        timing = {page: usb(page, 2) for page in range(3, 8)} if available else {}
+        return usb(1), usb(2), timing, scan(1)
 
+    available = False
+    if not args.baseline:
+        request = bytes([COMMAND_USB_STATUS, 0, 3, 2]) + bytes(60)
+        reply = dev.ask_command(request)
+        # Status v1 identifies the firmware's explicit rejection of a v2 page.
+        if len(reply) != RAW_REPORT_LEN or reply[:5] != bytes([COMMAND_USB_STATUS, 1, 1, 3, 3]):
+            decode_usb_status(reply, 3, 2)
+            available = True
     config = usb(0)
     scan_clock = scan(0)[13]
     print("Sampling. Use the keyboard workload for this trial now.", file=sys.stderr)
@@ -509,6 +521,7 @@ def command_usb_perf(dev, args) -> int:
     acquired = scan_counter_delta(scan_first[2], scan_last[2])
     processed = scan_counter_delta(scan_first[5], scan_last[5])
     result = {
+        "usb_performance_timing_available": available,
         "scan_window_seconds": seconds,
         "usb_configuration": dict(zip((
             "stack_speed", "requested_interval", "boot_interval", "descriptor_interval",
@@ -595,7 +608,9 @@ def command_scan_telemetry(dev, args) -> int:
         "scan_stats": stats,
         "legacy_window_seconds": elapsed,
         "legacy_rates_per_second": {
-            name: scan_counter_delta(first["counters"][name], second["counters"][name]) / elapsed
+            name: (scan_counter_delta(first["counters"][name], second["counters"][name]) / elapsed
+                   if first["counters"][name] is not None and second["counters"][name] is not None
+                   else None)
             for name in ("polls", "dma_boundaries", "accepted_banks")
         },
     }
