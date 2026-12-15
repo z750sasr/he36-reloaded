@@ -212,7 +212,7 @@ void he36_led_init(void)
     he36_gpio_config(HE36_GPIOB, 5u, HE36_GPIO_AF_PP_50);
     HE36_SPI2->CTLR1 = key_spi_mode;
     HE36_SPI2->CTLR2 = 0u;
-    uint32_t const now = (uint32_t)he36_micros();
+    uint32_t const now = he36_micros32();
     s_state[HE36_LED_KEYS] = (led_state_t){.low_since = now, .phase = LED_IDLE};
     s_state[HE36_LED_BAR] = (led_state_t){.low_since = now, .phase = LED_LATCH};
     s_ready = 1u;
@@ -248,7 +248,7 @@ static void start_bar(void)
     t->DMAINTENR = HE36_TIM_UDE;
     t->CTLR1 = HE36_TIM_ARPE | HE36_TIM_CEN;
 #ifdef HE36_RGB_TRANSPORT_RECOVERY
-    s_state[HE36_LED_BAR].phase_since = (uint32_t)he36_micros();
+    s_state[HE36_LED_BAR].phase_since = he36_micros32();
 #endif
     s_state[HE36_LED_BAR].phase = LED_DMA;
 }
@@ -269,7 +269,7 @@ static void start_keys(void)
     HE36_SPI2->CTLR2 = HE36_SPI_CTLR2_TXDMAEN;
     ch->CFGR |= HE36_DMA_CFGR_EN;
 #ifdef HE36_RGB_TRANSPORT_RECOVERY
-    s_state[HE36_LED_KEYS].phase_since = (uint32_t)he36_micros();
+    s_state[HE36_LED_KEYS].phase_since = he36_micros32();
 #endif
     s_state[HE36_LED_KEYS].phase = LED_DMA;
 }
@@ -448,7 +448,7 @@ static void quiesce(unsigned z, uint32_t now, bool cooldown)
         peripheral_stopped = !(HE36_TIM3->CTLR1 & HE36_TIM_CEN) &&
             HE36_TIM3->DMAINTENR == 0u && *bar_compare() == 0u;
     }
-    s->low_since = (uint32_t)he36_micros();
+    s->low_since = he36_micros32();
     if (released && peripheral_stopped && s->isolated) {
         s->phase = cooldown ? LED_COOLDOWN : LED_LATCH;
     } else {
@@ -529,7 +529,7 @@ static void service_transport(unsigned z, uint32_t now)
             s->phase_since = now;
             s->phase = LED_SPI_DRAIN;
         } else {
-            s->low_since = (uint32_t)he36_micros();
+            s->low_since = he36_micros32();
             s->phase = LED_LATCH;
             ++s_frames;
             note_complete(z, s->low_since);
@@ -544,7 +544,7 @@ static void service_transport(unsigned z, uint32_t now)
             if (busy) {
                 recover(z, now, DRAIN_TIMEOUT);
             } else {
-                s->low_since = (uint32_t)he36_micros();
+                s->low_since = he36_micros32();
                 s->phase = LED_LATCH;
                 ++s_frames;
                 note_complete(z, s->low_since);
@@ -580,7 +580,7 @@ void he36_led_poll(void)
         s_state[HE36_LED_BAR].phase == LED_IDLE &&
         !s_state[HE36_LED_BAR].pending)
         return;
-    uint32_t const now = (uint32_t)he36_micros();
+    uint32_t const now = he36_micros32();
     for (unsigned z = 0u; z < 2u; z++) {
         led_state_t *s = &s_state[z];
 #ifdef HE36_RGB_TRANSPORT_RECOVERY
@@ -602,7 +602,7 @@ void he36_led_poll(void)
 #endif
                     }
                     HE36_DMA1->INTFCR = 0xF00u;
-                    s->low_since = (uint32_t)he36_micros();
+                    s->low_since = he36_micros32();
                     s->phase = LED_LATCH;
                     if ((flags & 8u) == 0u) {
                         s_frames++;
@@ -620,7 +620,7 @@ void he36_led_poll(void)
                         s_errors++;
 #ifdef HE36_RGB_SMOOTH_30FPS
                         note_error(z);
-                        s->low_since = (uint32_t)he36_micros();
+                        s->low_since = he36_micros32();
 #endif
                         s->phase = LED_LATCH;
                     } else {
@@ -631,7 +631,7 @@ void he36_led_poll(void)
         }
         if (z == HE36_LED_KEYS && s->phase == LED_SPI_DRAIN &&
             (HE36_SPI2->STATR & HE36_SPI_STATR_BSY) == 0u) {
-            s->low_since = (uint32_t)he36_micros();
+            s->low_since = he36_micros32();
             s->phase = LED_LATCH;
             s_frames++;
 #ifdef HE36_RGB_SMOOTH_30FPS

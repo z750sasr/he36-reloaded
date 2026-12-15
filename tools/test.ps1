@@ -82,6 +82,13 @@ try {
     & $exe
     if ($LASTEXITCODE -ne 0) { throw "host tests failed with $LASTEXITCODE" }
 
+    $tickExe = Join-Path $BuildDir "he36_tick_tests.exe"
+    & $Python -m ziglang cc -std=c11 -O2 -Wall -Wextra -Werror `
+        -Iplatform/ch32v305/include tests/test_tick.c -o $tickExe
+    if ($LASTEXITCODE -ne 0) { throw "tick test build failed" }
+    & $tickExe
+    if ($LASTEXITCODE -ne 0) { throw "tick tests failed" }
+
     $usbPerfExe = Join-Path $BuildDir "he36_usb_perf_tests.exe"
     & $Python -m ziglang cc -std=c11 -O1 -Wall -Wextra -Werror -Wundef -Wshadow `
         -DHE36_USB_PERF_TEST_CLOCK=1 -Iplatform/ch32v305/include `

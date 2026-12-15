@@ -45,6 +45,7 @@ uint32_t he36_clock_hz(void);
 void     he36_tick_init(void);
 uint64_t he36_ticks(void);
 uint64_t he36_micros(void);
+uint32_t he36_micros32(void);
 uint32_t he36_millis(void);
 uint32_t he36_tick_hz(void);
 void     he36_delay_us(uint32_t us);

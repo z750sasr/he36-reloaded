@@ -46,8 +46,31 @@ void he36_tick_init(void)
     HE36_SYSTICK->CTLR = HE36_SYSTICK_CTLR_STE; /* STCLK=0: HCLK/8 */
 }
 
+/* Divide the low word in base 2^16 after reducing the high word.
+ * Clock setup supplies a nonzero divisor; divisors above 2^16 use the
+ * full-width path so appending a chunk cannot overflow. */
+static inline uint32_t div_u64_low32(uint64_t ticks, uint32_t divisor)
+{
+    const uint32_t hi = (uint32_t)(ticks >> 32);
+    const uint32_t lo = (uint32_t)ticks;
+
+    if (hi == 0u)
+        return lo / divisor;
+    if (divisor > 65536u)
+        return (uint32_t)(ticks / divisor);
+
+    uint32_t remainder = hi % divisor;
+    uint32_t value = (remainder << 16) | (lo >> 16);
+    const uint32_t quotient_hi = value / divisor;
+
+    remainder = value - quotient_hi * divisor;
+    value = (remainder << 16) | (lo & 0xFFFFu);
+    return (quotient_hi << 16) | (value / divisor);
+}
+
 uint64_t he36_micros(void) { return he36_ticks() / (uint64_t)s_ticks_per_us; }
-uint32_t he36_millis(void) { return (uint32_t)(he36_ticks() / (uint64_t)s_ticks_per_ms); }
+uint32_t he36_micros32(void) { return div_u64_low32(he36_ticks(), s_ticks_per_us); }
+uint32_t he36_millis(void) { return div_u64_low32(he36_ticks(), s_ticks_per_ms); }
 uint32_t he36_tick_hz(void) { return s_ticks_per_us * 1000000u; }
 
 static he36_pump_fn s_pump;

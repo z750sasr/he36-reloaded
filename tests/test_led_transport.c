@@ -50,7 +50,7 @@ static void test_dma_disable(he36_dma_channel_regs_t *ch)
 uint32_t SystemCoreClock = 144000000u;
 static uint32_t now;
 static unsigned clock_reads;
-uint64_t he36_micros(void)
+uint32_t he36_micros32(void)
 {
     ++clock_reads;
     return now;

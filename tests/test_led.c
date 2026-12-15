@@ -32,8 +32,8 @@ static he36_spi_regs_t test_spi1, test_spi2;
 #define HE36_SPI2 (&test_spi2)
 uint32_t SystemCoreClock = 144000000u;
 static uint32_t test_us;
-uint64_t he36_micros(void);
-uint64_t he36_micros(void) { return test_us; }
+uint32_t he36_micros32(void);
+uint32_t he36_micros32(void) { return test_us; }
 #include "../bsp/he36/led_strip.c"
 
 static uint8_t decode_pwm(const uint8_t *p, uint8_t one)
