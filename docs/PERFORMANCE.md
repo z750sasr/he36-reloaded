@@ -856,3 +856,69 @@ suspend/resume, recovery, and flash saves. Verify Rapid Trigger, advanced
 keys, output release, and USB reliability on the keyboard. Keep detailed
 USB latency instrumentation for these runs. The optional F variant is
 deferred until the hardware comparison shows a reason to trade it away.
+
+## Production-performance pass
+
+Build E is the control and remains in build-comprehensive-performance.
+The diagnostics-only variant is in build-production-performance/comparison/diagnostics
+and the complete candidate is in build-production-performance. All three
+use the same functional feature flags and -O2 LTO. The earlier instrumented
+builds remain available for profiling.
+
+| Build | USB performance and scan-poll profiling | Application BIN | Fast flash | Slow RGB code | Static SRAM | Free below stack floor |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| E | On | 94,528 B | 94,484 B | 3,840 B | 24,364 B | 212 B |
+| Diagnostics reduced | Off | 92,732 B | 92,688 B | 3,840 B | 24,072 B | 504 B |
+| Production | Off | 93,208 B | 93,164 B | 3,840 B | 24,072 B | 504 B |
+
+The instrumentation cut saves 1,796 BIN bytes and 292 bytes of static SRAM.
+The diagonal math and timestamp changes together add 476 BIN bytes over the
+diagnostics-only variant. Production is 1,320 BIN bytes smaller than E.
+These are build measurements. They do not measure throughput or CPU cycles.
+
+Commit 4dd80f2 makes scan-poll profiling optional. Detailed scan timing
+forces poll profiling on. With poll profiling disabled, the IRQ scanner
+still reads its functional timeout clock, and fault, queue, acquired and
+processed matrix, and bank-overrun counters remain. Bit 1 of byte 63 of
+0x9F marks the poll rate and maximum poll gap as unavailable. Bit 0 retains
+the existing essential-counter flag. The CLI presents those fields as null
+and can report USB status v1 when the firmware explicitly rejects v2 timing.
+
+Commit c200c16 uses a nine-step restoring square root for the 17-bit sum of
+two squared axes and a 256-entry table for the exact normalized magnitude.
+The generic unsigned square root remains available with the same results.
+The settings task consumes the foreground millisecond timestamp and tells
+the caller to refresh it after journal or calibration flash service. It
+retains the microsecond inter-page gap and USB resume deferral.
+
+The split timebase quotient passed 56,063 arithmetic checks covering
+counter rollover, millisecond wrap, additional clock rates, and long
+uptime. RISC-V disassembly showed that its common branch uses two native
+divide and two remainder instructions in place of the libgcc division
+call. Target cycle measurements are pending, so the existing coherent
+counter reads and timebase conversions remain in production.
+
+All three application ELFs passed 84 checks. The two new variants have
+byte-identical recovery, reset-stub, and scanbench BINs. The relocated RGB,
+RAM flash writer, vector placement, interrupt return instructions, and
+sensitive LTO exclusions were checked. The production host suite passed
+728,070 main C checks, 130,051 direct square-root comparisons, 327,680
+XInput vectors, and the ADC, USB, RGB, settings, calibration, and recovery
+suites. Python ran 72 tests with one skipped legacy probe fixture. The
+production Foundation transfer test accepted the 93,208-byte application.
+
+Use the full baseline PowerShell splat in the preceding build recipe.
+Set UsbPerfDiagnostics to false and use both -DisableDetailedPerfTiming
+and -DisableScanPollProfiling with -EnableLto. For the diagnostics-only
+variant use commit 4dd80f2 and the libhmk dependency from Build E.
+For production use commit c200c16 and the dependencies/libhmk directory
+in build-production-performance. Use TinyUSB from Build E for both.
+For a byte-identical build copy the saved generated/he36_build.h after
+configuration as in the preceding recipe. The production firmware-source.txt
+lists every source and build-input section used to produce the image.
+
+Hardware comparison remains pending. Use Build E, the diagnostics-only
+image, and the production image at matched saved settings. Record sustained
+rates, queue pressure, input correctness, and RGB and USB behavior under
+the specified workloads. The 8,000 Hz target has not yet been measured
+for this candidate.
