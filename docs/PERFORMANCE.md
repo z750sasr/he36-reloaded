@@ -922,3 +922,56 @@ image, and the production image at matched saved settings. Record sustained
 rates, queue pressure, input correctness, and RGB and USB behavior under
 the specified workloads. The 8,000 Hz target has not yet been measured
 for this candidate.
+
+## RGB and timer performance pass
+
+The application in `build-rgb-timer-performance/artifacts/he36_hmk.bin` was
+built from 1a5ebd7 with the production-performance CMake settings and pinned
+dependencies. The application SHA-256 is
+`801434e6e71af3f69fffb28649d2434f6ca3120c3ff3c6be5f6839457d386b72`.
+Use the production recipe above with `-BuildDir build-rgb-timer-performance`
+and the original production libhmk and Build E TinyUSB directories.
+
+| Build | Application BIN | Fast flash | Slow RGB | Static SRAM | Free below stack floor |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Production control | 93,208 B | 93,164 B | 3,840 B | 24,072 B | 504 B |
+| Uniform batch | 93,252 B | 93,208 B | 3,840 B | 24,072 B | 504 B |
+| Plus RV32 timer conversions | 93,120 B | 93,076 B | 3,840 B | 24,064 B | 512 B |
+| Plus waveform reuse | 93,344 B | 93,300 B | 3,840 B | 24,064 B | 512 B |
+| Plus pixel geometry | 93,452 B | 93,408 B | 3,840 B | 24,064 B | 512 B |
+
+- **Uniform rendering** completes a 36-key frame in six service calls and a
+  five-pixel lightbar frame in one. Complex frames still render one pixel
+  per call. The foreground host test rendered all 30 keyboard and 60 lightbar
+  frames scheduled during one simulated second of uniform breathing.
+- **Timestamp conversion** uses one native division before the SysTick
+  high word changes. Across the tested rollover and long-uptime values,
+  the original path used 61–80 RV32 instructions and the new path used
+  nine before high-word rollover and 23 after. The original full-width
+  microsecond API, coherent read loop, and large-divisor fallback remain.
+- **Waveform reuse** compared the running target transport before and after.
+  The uniform keyboard frame fell from 7,408 to 5,623 instructions and the
+  uniform lightbar frame from 1,941 to 1,049. In the alternating-color
+  case it added 350 and 40 instructions per frame, respectively. Mixed
+  pairs also improved. The DMA buffers matched in all six measurements.
+  Host tests additionally cover both pad formats, Caps Lock, cap changes,
+  and retry after a transfer fault.
+- **Geometry** reduced mean renderer instructions per pixel from 133.5 to
+  99.2 for Galaxy and 127.2 to 92.3 for Rotation, with 984 samples per
+  effect across both zones. Waves remained at 87.8. The host comparison
+  checks physical positions, all brightness settings, all flag combinations,
+  and the equivalent headings 256 and 0. The renderer links at 0x08030000.
+
+The timer, encoding and geometry instruction counts came from independently
+built RV32 application ELFs executed in an emulator. The counts describe
+executed instructions in isolated functions or software service calls.
+Hardware cycle timing and whole-keyboard performance require physical runs.
+The final build passed 84 ELF checks, Foundation packaging, and the full host
+suite, including the Foundation application transfer. The reset stub and
+recovery image hashes match the production control.
+
+Physical A/B measurements are pending for RGB off, uniform breathing,
+Galaxy and Rotation, rainbow and reactive effects, gamepad with animated RGB,
+and gamepad plus Rapid Trigger with animated RGB. Measure sustained acquired
+and processed scan rates, foreground gaps, RGB cadence, missed frames,
+overflows, dropped banks, and USB report failures at matched settings.
