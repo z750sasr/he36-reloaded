@@ -14,6 +14,7 @@
 *.d
 *.elf
 *.bin
+!/web/static/firmware/he36-*.bin
 *.hex
 *.map
 *.lst
@@ -30,3 +31,5 @@ desktop.ini
 # python
 __pycache__/
 *.pyc
+
+/graphify-out/
