@@ -179,7 +179,9 @@ def render_keymap(table):
         "",
     ] + macro + [
         "",
-        "#ifdef HE36_RGB_EFFECTS",
+        "#ifdef HE36_SEVEN_PROFILES",
+        "#define DEFAULT_KEYMAPS {" + ", ".join(["HE36_DEFAULT_KEYMAP"] * 7) + "}",
+        "#elif defined(HE36_RGB_EFFECTS)",
         "#define DEFAULT_KEYMAPS {HE36_DEFAULT_KEYMAP, HE36_DEFAULT_KEYMAP, HE36_DEFAULT_KEYMAP, HE36_DEFAULT_KEYMAP, HE36_DEFAULT_KEYMAP}",
         "#else",
         "#define DEFAULT_KEYMAPS {HE36_DEFAULT_KEYMAP, HE36_DEFAULT_KEYMAP, HE36_DEFAULT_KEYMAP, HE36_DEFAULT_KEYMAP}",
@@ -194,7 +196,7 @@ def render_keymap(table):
 def render_metadata(table, persistent=False, foundation=False, rgb_effects=False,
                     rgb_brightness_experiment=False, transport_diagnostics=False,
                     usb_status_pages=False, lighting_policy=False):
-    profiles = [default_keymaps(table)[:3] for _ in range(5 if rgb_effects else 4)]
+    profiles = [default_keymaps(table)[:3] for _ in range(7 if rgb_effects else 4)]
     metadata = {
         "name": "HE36",
         "vendorId": 0x1209,

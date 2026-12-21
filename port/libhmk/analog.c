@@ -97,7 +97,7 @@ void he36_scan_stats_command(uint8_t response[64])
     response[0] = HE36_COMMAND_SCAN_STATS;
     memcpy(response + 1u, &s_scan_hz, sizeof(s_scan_hz));
     memcpy(response + 5u, &errors, sizeof(errors));
-#ifdef HE36_RGB_EFFECTS
+#if defined(HE36_RGB_EFFECTS) && !defined(HE36_SEVEN_PROFILES)
     response[9] = eeconfig->current_profile == HE36_FIFTH_PROFILE && he36_saved_fifth_profile;
 #endif
 }

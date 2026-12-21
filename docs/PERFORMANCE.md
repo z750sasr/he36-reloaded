@@ -7,6 +7,31 @@
 > device operations require exact current-session authorization and a separately
 > reviewed plan (see [`FLASHING.md`](FLASHING.md) and [`RECOVERY.md`](RECOVERY.md)).
 
+## Seven-profile candidate 0x0109
+
+Against the RGB timer performance build with matching options, static SRAM
+fell from 24,064 to 20,836 bytes. The 24 KiB data region has 3,740 bytes free.
+The separate 7,680-byte stack reservation is unchanged. The application grew
+from 93,452 to 93,920 bytes. The relocated RGB section remains 3,840 bytes.
+The stack high-water mark has not been measured on hardware.
+
+The RV32 instruction harness in tools/bench_input.py compares the two libhmk
+versions using the same five-profile ABI, GCC -O2, no LTO and simulated USB.
+It counts one warmed layout and XInput pass, including harness dispatch.
+
+| Workload | Previous instructions | Candidate instructions |
+| --- | ---: | ---: |
+| Keyboard idle | 1,288 | 292 |
+| Gamepad idle | 2,951 | 329 |
+| Four axis bindings idle | 3,043 | 329 |
+| Keyboard press | 2,321 | 1,632 |
+| Four axis bindings press | 4,414 | 3,813 |
+
+The harness excludes ADC, matrix updates, real USB timing and RGB. These
+results cannot establish scan rate or latency on the seven-profile hardware.
+
+## Earlier performance records
+
 Two kinds of numbers appear here:
 
 - **measured** — produced by the current build tree on this machine.

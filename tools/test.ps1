@@ -23,8 +23,10 @@ $libhmk = if ($LibhmkDir) { (Resolve-Path -LiteralPath $LibhmkDir).ProviderPath 
     [System.IO.Path]::GetFullPath((Join-Path $root "../libhmk"))
 }
 
+$previousTestLib = $env:HE36_TEST_LIBHMK
 Push-Location $root
 try {
+    $env:HE36_TEST_LIBHMK = $libhmk
     & $Python -m unittest discover -s tests -p "test_*.py"
     if ($LASTEXITCODE -ne 0) { throw "Python host tests failed" }
 
@@ -118,16 +120,20 @@ try {
     & $timerSensorPollExe
     if ($LASTEXITCODE -ne 0) { throw "timer-triggered sensor poll tests failed" }
 
-    $irqSensorPollExe = Join-Path $BuildDir "he36_sensor_poll_irq_tests.exe"
-    & $Python -m ziglang cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wundef -Wshadow `
-        -DHE36_FAST_SCAN=1 -DHE36_SCAN_DIAGNOSTICS=1 -DHE36_RGB_EFFECTS=1 `
-        -DHE36_ADC_TIMER_TRIGGERED=1 -DHE36_ADC_DMA_IRQ_SCAN=1 `
-        -Itests/sensor_poll_stubs -Iplatform/ch32v305/include -Ibsp/he36/include -Itests `
-        bsp/he36/sensor.c bsp/he36/sensor_map.c tests/test_sensor_poll.c `
-        tests/test_sensor_poll_main.c -o $irqSensorPollExe
-    if ($LASTEXITCODE -ne 0) { throw "DMA interrupt sensor test build failed" }
-    & $irqSensorPollExe
-    if ($LASTEXITCODE -ne 0) { throw "DMA interrupt sensor tests failed" }
+    foreach ($selection in "irq", "irq_early") {
+        $irqSensorPollExe = Join-Path $BuildDir "he36_sensor_poll_${selection}_tests.exe"
+        $earlyFlags = @()
+        if ($selection -eq "irq_early") { $earlyFlags += "-DHE36_ADC_EARLY_BANK_SELECT=1" }
+        & $Python -m ziglang cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wundef -Wshadow `
+            -DHE36_FAST_SCAN=1 -DHE36_SCAN_DIAGNOSTICS=1 -DHE36_RGB_EFFECTS=1 `
+            -DHE36_ADC_TIMER_TRIGGERED=1 -DHE36_ADC_DMA_IRQ_SCAN=1 @earlyFlags `
+            -Itests/sensor_poll_stubs -Iplatform/ch32v305/include -Ibsp/he36/include -Itests `
+            bsp/he36/sensor.c bsp/he36/sensor_map.c tests/test_sensor_poll.c `
+            tests/test_sensor_poll_main.c -o $irqSensorPollExe
+        if ($LASTEXITCODE -ne 0) { throw "DMA interrupt sensor ($selection) test build failed" }
+        & $irqSensorPollExe
+        if ($LASTEXITCODE -ne 0) { throw "DMA interrupt sensor ($selection) tests failed" }
+    }
 
     $recoveryExe = Join-Path $BuildDir "he36_recovery_tests.exe"
     & $Python -m ziglang cc -std=c11 -O1 -Wall -Wextra -Werror `
@@ -152,6 +158,19 @@ try {
 
     $rgb30Exe = Join-Path $BuildDir "he36_rgb_smooth_tests.exe"
     & $Python -m ziglang cc -std=gnu11 -mno-ms-bitfields -O1 -Wall -Wextra -Werror -DHE36_LIBHMK=1 -DHE36_RGB_EFFECTS=1 `
+        -DHE36_RGB_SMOOTH_30FPS=1 -DHE36_RGB_LIGHTBAR_60FPS=1 -DHE36_CALIBRATION_FLASH_WRITES=1 -DHE36_ADC_DMA_IRQ_SCAN=1 -DHE36_COMPAT_STAGE=5 -DHE36_RGB_BRIGHTNESS_EXPERIMENT=1 -DHE36_PER_KEY_CALIBRATION=1 `
+        -DHE36_FAST_SCAN=1 -DHE36_PERSISTENT_SETTINGS=1 -DHE36_SETTINGS_TEST_BACKEND=1 `
+        -Iplatform/ch32v305/include -Ibsp/he36/include -Iport/libhmk/include `
+        "-I$libhmk/include" tests/test_rgb_effects.c bsp/he36/led_map.c `
+        port/libhmk/led_config.c port/libhmk/rgb_effects.c port/libhmk/rgb_install.c `
+        port/libhmk/settings.c port/libhmk/wear_leveling_ram.c "$libhmk/src/eeconfig.c" `
+        "$libhmk/src/layout.c" platform/ch32v305/settings_journal.c platform/ch32v305/crc32.c -o $rgb30Exe
+    if ($LASTEXITCODE -ne 0) { throw "RGB-P1 render test build failed" }
+    & $rgb30Exe
+    if ($LASTEXITCODE -ne 0) { throw "RGB-P1 render tests failed" }
+
+    $rgb30Exe = Join-Path $BuildDir "he36_rgb_seven_tests.exe"
+    & $Python -m ziglang cc -std=gnu11 -DHE36_SEVEN_PROFILES=1 port/libhmk/profile_cache.c -mno-ms-bitfields -O1 -Wall -Wextra -Werror -DHE36_LIBHMK=1 -DHE36_RGB_EFFECTS=1 `
         -DHE36_RGB_SMOOTH_30FPS=1 -DHE36_RGB_LIGHTBAR_60FPS=1 -DHE36_CALIBRATION_FLASH_WRITES=1 -DHE36_ADC_DMA_IRQ_SCAN=1 -DHE36_COMPAT_STAGE=5 -DHE36_RGB_BRIGHTNESS_EXPERIMENT=1 -DHE36_PER_KEY_CALIBRATION=1 `
         -DHE36_FAST_SCAN=1 -DHE36_PERSISTENT_SETTINGS=1 -DHE36_SETTINGS_TEST_BACKEND=1 `
         -Iplatform/ch32v305/include -Ibsp/he36/include -Iport/libhmk/include `
@@ -194,6 +213,19 @@ try {
         Join-Path $root "../he36_reloaded-deps/tinyusb/src"
     }
     & $Python -m ziglang cc -std=gnu11 -mno-ms-bitfields -O1 -Wall -Wextra -Werror -Wno-unused-parameter `
+        -DHE36_LIBHMK=1 -DHE36_RGB_EFFECTS=1 -DHE36_FOUNDATION_APP=1 `
+        -DBOARD_USB_FS=1 -DBOARD_USB_HS=1 -DCFG_TUSB_MCU=OPT_MCU_CH32V307 -Iport/libhmk/include -Isrc/usb `
+        -Iplatform/ch32v305/include -Ibsp/he36/include `
+        "-I$libhmk/include" "-I$tinyusb" tests/test_input_ownership.c `
+        "$libhmk/src/layout.c" "$libhmk/src/hid.c" "$libhmk/src/keycodes.c" `
+        "$libhmk/src/advanced_keys.c" "$libhmk/src/deferred_actions.c" `
+        "$libhmk/src/matrix.c" "$libhmk/src/xinput.c" -o $inputExe
+    if ($LASTEXITCODE -ne 0) { throw "input ownership test build failed" }
+    & $inputExe
+    if ($LASTEXITCODE -ne 0) { throw "input ownership tests failed with $LASTEXITCODE" }
+
+    $inputExe = Join-Path $BuildDir "he36_input_seven_tests.exe"
+    & $Python -m ziglang cc -std=gnu11 -DHE36_SEVEN_PROFILES=1 -DHE36_PERSISTENT_SETTINGS=1 -DHE36_USB_RELIABLE_KEYBOARD=1 -DHE36_USB_KEYBOARD_TRANSITION_QUEUE=1 port/libhmk/profile_cache.c "$libhmk/src/eeconfig.c" -mno-ms-bitfields -O1 -Wall -Wextra -Werror -Wno-unused-parameter `
         -DHE36_LIBHMK=1 -DHE36_RGB_EFFECTS=1 -DHE36_FOUNDATION_APP=1 `
         -DBOARD_USB_FS=1 -DBOARD_USB_HS=1 -DCFG_TUSB_MCU=OPT_MCU_CH32V307 -Iport/libhmk/include -Isrc/usb `
         -Iplatform/ch32v305/include -Ibsp/he36/include `
@@ -278,5 +310,6 @@ try {
     & $flashExe
     if ($LASTEXITCODE -ne 0) { throw "flash controller host tests failed with $LASTEXITCODE" }
 } finally {
+    $env:HE36_TEST_LIBHMK = $previousTestLib
     Pop-Location
 }

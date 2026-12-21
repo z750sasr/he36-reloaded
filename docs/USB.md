@@ -774,3 +774,12 @@ powered bus that looks legitimately suspended stays connected until host
 traffic or reset appears. Pulse timing, suspend current, OS wake behavior,
 active throughput and repeated physical cycling remain hardware acceptance
 items.
+
+## One-shot macro transitions
+
+A starting PRESS survives the launch pass so the host can see the down edge
+even at a millisecond boundary. One-tick keyboard and modifier taps commit
+their down state before the transition queue sees the release. Unqueued
+outputs stay down through the launch pass. Consecutive taps advance on
+separate passes. Existing queue expiry, resync and profile barriers still
+apply. The host tests cover busy-endpoint ordering within the queue lifetime.

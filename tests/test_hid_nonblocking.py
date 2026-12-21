@@ -1,12 +1,13 @@
 """Regression guards for libhmk's polled-USB HID sender."""
 from __future__ import annotations
 
+import os
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LIBHMK = Path(__file__).resolve().parents[2] / "libhmk" / "src"
+LIBHMK = Path(os.environ.get("HE36_TEST_LIBHMK", ROOT.parent / "libhmk")) / "src"
 
 
 def function_body(source: str, signature: str) -> str:

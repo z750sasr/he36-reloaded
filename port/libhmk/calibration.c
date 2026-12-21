@@ -23,10 +23,13 @@ typedef struct {
     uint16_t raw, logical, filtered, anchor, low, high, noise;
     uint16_t ceiling, peak, agreement, startup_ceiling;
     int16_t drift_credit;
-    uint8_t cycles, clipped;
-    he36_cal_progress_t progress;
-    bool seen, armed, resting, at_peak, returning, clipped_fault, wait_motion;
+    uint8_t cycles, clipped, progress;
+    /* Local state only. Saved records and USB fields retain their wire layout. */
+    bool seen : 1, armed : 1, resting : 1, at_peak : 1;
+    bool returning : 1, clipped_fault : 1, wait_motion : 1;
 } cal_runtime_t;
+_Static_assert(HE36_CAL_INVALID <= UINT8_MAX, "progress must fit in one byte");
+_Static_assert(sizeof(cal_runtime_t) == 52u, "unexpected per-key calibration RAM");
 
 static cal_runtime_t runtime[HE36_CAL_KEYS];
 static he36_cal_snapshot_t live, saved, guide, saving;

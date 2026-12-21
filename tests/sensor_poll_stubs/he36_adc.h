@@ -12,7 +12,12 @@ void he36_adc_failure_set_context(uint32_t current_bank, uint32_t completed_bank
 void he36_adc_failure_report(he36_adc_failure_reason_t reason);
 #ifdef HE36_ADC_TIMER_TRIGGERED
 int he36_adc_trigger_next(void);
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+int he36_adc_timer_finish(void);
+int he36_adc_timer_copy_completed(uint16_t *destination);
+#else
 int he36_adc_timer_collect(uint16_t *destination);
+#endif
 int he36_adc_timer_rearm(void);
 uint32_t he36_adc_timer_armed_at(void);
 #ifdef HE36_ADC_DMA_IRQ_SCAN

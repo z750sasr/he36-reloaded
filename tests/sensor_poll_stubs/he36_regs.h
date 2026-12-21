@@ -28,7 +28,11 @@ extern he36_gpio_regs_t g_test_gpio[4];
 static inline void he36_gpio_clock(he36_gpio_regs_t *port) { (void)port; }
 static inline void he36_gpio_config(he36_gpio_regs_t *port, unsigned pin, uint32_t cfg)
 { (void)port; (void)pin; (void)cfg; }
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+void he36_gpio_write(he36_gpio_regs_t *port, uint32_t mask, uint32_t value);
+#else
 static inline void he36_gpio_write(he36_gpio_regs_t *port, uint32_t mask, uint32_t value)
 { (void)port; (void)mask; (void)value; }
+#endif
 
 #endif

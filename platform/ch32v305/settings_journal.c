@@ -6,6 +6,10 @@
 #include <string.h>
 
 #include "he36_memory.h"
+#ifdef HE36_SEVEN_PROFILES
+#include "he36_profile_cache.h"
+#include "wear_leveling.h"
+#endif
 #include "he36_platform.h"
 
 #define SETTINGS_MAGIC 0x53363348u /* H36S */
@@ -60,6 +64,21 @@ static uint32_t payload_size(void)
 static int read_header(uint32_t slot, settings_header_t *header)
 {
     memcpy(header, settings_address(slot), sizeof(*header));
+#ifdef HE36_SEVEN_PROFILES
+    const uint32_t size = slot < HE36_SETTINGS_FIVE_START ? 8700u :
+        slot < HE36_SETTINGS_LEGACY_START ? 6240u : 5010u;
+    const uint32_t capacity = (slot < HE36_SETTINGS_LEGACY_START ?
+        HE36_SETTINGS_SLOT_SIZE : HE36_SETTINGS_LEGACY_SLOT_SIZE) - HE36_SETTINGS_PAGE_SIZE;
+    const uint8_t *payload = settings_address(slot + HE36_SETTINGS_PAGE_SIZE);
+    return header->magic == SETTINGS_MAGIC && header->format == SETTINGS_FORMAT &&
+        header->config_size == size && size <= s_data.config_size &&
+        header->lighting_size <= s_data.lighting_size &&
+        header->lighting_size <= capacity - size &&
+        header->commit == SETTINGS_COMMIT &&
+        header->header_crc == he36_crc32(header, offsetof(settings_header_t, header_crc)) &&
+        header->payload_crc == he36_crc32(payload, size + header->lighting_size) &&
+        he36_profiles_validate(payload, size, header->lighting_size);
+#else
     const int legacy_slot = s_data.legacy_config_size && slot >= HE36_SETTINGS_LEGACY_START;
     const uint32_t capacity = (legacy_slot ? HE36_SETTINGS_LEGACY_SLOT_SIZE :
                                             HE36_SETTINGS_SLOT_SIZE) - HE36_SETTINGS_PAGE_SIZE;
@@ -95,6 +114,7 @@ static int read_header(uint32_t slot, settings_header_t *header)
            header->payload_crc ==
                he36_crc32(settings_address(slot + HE36_SETTINGS_PAGE_SIZE),
                           header->config_size + header->lighting_size);
+#endif
 }
 
 int he36_settings_journal_load(const he36_settings_data_t *data)
@@ -106,6 +126,10 @@ int he36_settings_journal_load(const he36_settings_data_t *data)
     s_sequence = 0u;
     s_dirty = 1;
 
+#ifdef HE36_SEVEN_PROFILES
+    if (data->config_size != WL_VIRTUAL_SIZE || !data->lighting)
+        return 0;
+#endif
     if (data->config_size > capacity || data->lighting_size > capacity - data->config_size ||
         (data->pre_tuning_lighting_size &&
          data->pre_tuning_lighting_size > data->lighting_size) ||
@@ -124,6 +148,9 @@ int he36_settings_journal_load(const he36_settings_data_t *data)
     s_data = *data;
     /* This output pointer belongs to the caller's load invocation only. */
     s_data.loaded_config_size = NULL;
+#ifdef HE36_SEVEN_PROFILES
+    s_data.loaded_lighting_size = NULL;
+#endif
     s_status = HE36_SETTINGS_SAVED;
 
     uint32_t stored_lighting_size = 0u;
@@ -135,9 +162,9 @@ int he36_settings_journal_load(const he36_settings_data_t *data)
             const uint32_t delta = header.sequence - s_sequence;
             /* Once migrated, prefer a current record over old geometry.
              * A rollback may have incremented the separate legacy sequence. */
-            const int current = header.config_size == s_data.config_size;
-            const int active_current = s_active_config_size == s_data.config_size;
-            if (s_active == 0u || (current && !active_current) ||
+            const uint32_t current = header.config_size;
+            const uint32_t active_current = s_active_config_size;
+            if (s_active == 0u || (current > active_current) ||
                 (current == active_current && delta != 0u && delta < 0x80000000u)) {
                 s_active = slot;
                 s_active_config_size = header.config_size;
@@ -150,7 +177,15 @@ int he36_settings_journal_load(const he36_settings_data_t *data)
         return 0;
     }
     const uint8_t *payload = settings_address(s_active + HE36_SETTINGS_PAGE_SIZE);
+#ifdef HE36_SEVEN_PROFILES
+    const unsigned count = s_active < HE36_SETTINGS_FIVE_START ? 7u :
+        s_active < HE36_SETTINGS_LEGACY_START ? 5u : 4u;
+    he36_profiles_attach(payload, count);
+    if (data->loaded_lighting_size)
+        *data->loaded_lighting_size = stored_lighting_size;
+#else
     memcpy(s_data.config, payload, s_active_config_size);
+#endif
     memcpy(s_data.lighting, payload + s_active_config_size, stored_lighting_size);
     if (stored_lighting_size < s_data.lighting_size) {
         memset((uint8_t *)s_data.lighting + stored_lighting_size, 0,
@@ -217,13 +252,25 @@ static void prepare_payload_page(void)
     }
 
     uint8_t *page = (uint8_t *)s_page;
+#ifndef HE36_SEVEN_PROFILES
     const uint8_t *config = s_data.config;
+#endif
     const uint8_t *lighting = s_data.lighting;
     memset(page, 0xFF, sizeof(s_page));
+#ifdef HE36_SEVEN_PROFILES
+    const uint32_t remaining = start < s_data.config_size ? s_data.config_size - start : 0u;
+    const uint32_t config_bytes = remaining < used ? remaining : used;
+    if (config_bytes)
+        wear_leveling_read(start, page, config_bytes);
+    if (used > config_bytes)
+        memcpy(page + config_bytes, lighting + (start + config_bytes - s_data.config_size),
+               used - config_bytes);
+#else
     for (uint32_t i = 0u; i < used; ++i) {
         const uint32_t pos = start + i;
         page[i] = pos < s_data.config_size ? config[pos] : lighting[pos - s_data.config_size];
     }
+#endif
     s_crc = he36_crc32_update(s_crc, page, used);
 }
 
@@ -281,6 +328,9 @@ void he36_settings_journal_task(void)
         return;
     }
 
+#ifdef HE36_SEVEN_PROFILES
+    he36_profiles_committed(settings_address(s_target + HE36_SETTINGS_PAGE_SIZE));
+#endif
     s_active = s_target;
     s_active_config_size = s_data.config_size;
     s_sequence = s_header.sequence;

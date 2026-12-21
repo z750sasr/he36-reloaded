@@ -780,9 +780,16 @@ static int adc_timer_incomplete(void)
 #endif
 }
 
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+int he36_adc_timer_finish(void)
+#else
 int he36_adc_timer_collect(uint16_t *destination)
+#endif
 {
-    if (!s_running || destination == 0 ||
+    if (!s_running ||
+#ifndef HE36_ADC_EARLY_BANK_SELECT
+        destination == 0 ||
+#endif
         s_timer_state == HE36_ADC_TX_FAULT ||
         s_timer_state == HE36_ADC_TX_IDLE) {
         he36_adc_failure_report(HE36_ADC_FAIL_TRANSACTION_STATE);
@@ -895,6 +902,32 @@ int he36_adc_timer_collect(uint16_t *destination)
 #ifdef HE36_ADC_DMA_IRQ_SCAN
     __asm__ volatile("fence iorw,iorw" ::: "memory");
 #endif
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    /* The old samples must be immutable before the mux can move. Check the
+     * disable took effect before acknowledging CH1 and returning to the ISR. */
+    if ((HE36_DMA1_CH1->CFGR & HE36_DMA_CFGR_EN) != 0u ||
+        (HE36_TIM4->CTLR1 & HE36_TIM_CEN) != 0u) {
+        s_errors++;
+        g_he36_scan_counters.sync_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        he36_adc_failure_report(HE36_ADC_FAIL_REARM_STATE);
+        return -1;
+    }
+    HE36_DMA1->INTFCR = 0x0Fu;
+    s_timer_state = HE36_ADC_TX_COPY_PENDING;
+    return 1;
+}
+
+int he36_adc_timer_copy_completed(uint16_t *destination)
+{
+    if (!s_running || destination == 0 || s_timer_state != HE36_ADC_TX_COPY_PENDING) {
+        s_errors++;
+        g_he36_scan_counters.sync_errors++;
+        s_timer_state = HE36_ADC_TX_FAULT;
+        he36_adc_failure_report(HE36_ADC_FAIL_TRANSACTION_STATE);
+        return -1;
+    }
+#endif
 #if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     const uint32_t copy_start = HE36_SYSTICK->CNT_L;
 #endif
@@ -905,7 +938,13 @@ int he36_adc_timer_collect(uint16_t *destination)
     he36_scan_timing_add(&g_he36_scan_timings.copying,
                          HE36_SYSTICK->CNT_L - copy_start);
 #endif
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    /* Finish CPU reads before rearm can hand the buffer back to DMA. */
+    __asm__ volatile("fence iorw,iorw" ::: "memory");
+    s_timer_state = HE36_ADC_TX_DONE;
+#else
     HE36_DMA1->INTFCR = 0x0Fu;
+#endif
     s_passes++;
     return 1;
 }

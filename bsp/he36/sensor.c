@@ -239,11 +239,20 @@ static void record_accepted_bank(unsigned bank, uint32_t now, uint32_t selected_
 #ifdef HE36_ADC_TIMER_TRIGGERED
 static int timer_next_bank(unsigned next_bank, uint32_t completed_banks)
 {
+#ifndef HE36_ADC_EARLY_BANK_SELECT
 #if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     const uint32_t switch_at = scan_now();
 #endif
     bank_switch(s_bank, next_bank);
     s_select_at = scan_now();
+#endif
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    const uint32_t rearm_start = scan_now();
+#else
+    const uint32_t rearm_start = s_select_at;
+#endif
+#endif
     he36_adc_failure_set_context(next_bank, completed_banks);
     const int armed = he36_adc_timer_rearm();
 #if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
@@ -258,8 +267,10 @@ static int timer_next_bank(unsigned next_bank, uint32_t completed_banks)
 #if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
     he36_scan_timing_add(&g_he36_scan_timings.select_to_arm,
                          he36_adc_timer_armed_at() - s_select_at);
+#ifndef HE36_ADC_EARLY_BANK_SELECT
     he36_scan_timing_add(&g_he36_scan_timings.bank_switch, s_select_at - switch_at);
-    he36_scan_timing_add(&g_he36_scan_timings.rearm, rearmed_at - s_select_at);
+#endif
+    he36_scan_timing_add(&g_he36_scan_timings.rearm, rearmed_at - rearm_start);
 #endif
     return 0;
 }
@@ -355,7 +366,30 @@ static void irq_scan_fault(void)
 void he36_sensor_dma_irq(void)
 {
     he36_bank_snapshot_t snapshot;
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    /* Keep the logical owner and timestamp of the old bank through the copy.
+     * Only its physical enable changes early. TIM4 still runs its entire
+     * configured settle window plus guard after CH1 has been rearmed. */
+    const unsigned next_bank = (s_bank + 1u == HE36_BANK_COUNT) ? 0u : s_bank + 1u;
+#ifdef HE36_SCAN_DIAGNOSTICS
+    const uint32_t selected_at = s_select_at;
+#endif
+    if (he36_adc_timer_finish() != 1) {
+        irq_scan_fault();
+        return;
+    }
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
+    const uint32_t switch_at = scan_now();
+#endif
+    bank_switch(s_bank, next_bank);
+    s_select_at = scan_now();
+#if defined(HE36_SCAN_DIAGNOSTICS) && HE36_DETAILED_PERF_TIMING
+    he36_scan_timing_add(&g_he36_scan_timings.bank_switch, s_select_at - switch_at);
+#endif
+    const int result = he36_adc_timer_copy_completed(snapshot.samples);
+#else
     const int result = he36_adc_timer_collect(snapshot.samples);
+#endif
     if (result != 1) {
         irq_scan_fault();
         return;
@@ -366,9 +400,13 @@ void he36_sensor_dma_irq(void)
     snapshot.generation = ++s_generation;
 #ifdef HE36_SCAN_DIAGNOSTICS
     const uint32_t flags = he36_adc_last_boundary_flags();
+#endif
+#ifndef HE36_ADC_EARLY_BANK_SELECT
+#ifdef HE36_SCAN_DIAGNOSTICS
     const uint32_t selected_at = s_select_at;
 #endif
     const unsigned next_bank = (s_bank + 1u == HE36_BANK_COUNT) ? 0u : s_bank + 1u;
+#endif
     const int rearmed = timer_next_bank(next_bank, s_generation);
 #ifdef HE36_SCAN_DIAGNOSTICS
     if ((flags & (HE36_DMA_INTFR_HT1 | HE36_DMA_INTFR_TC1)) ==

@@ -94,6 +94,21 @@ class LibhmkGeneratorTests(unittest.TestCase):
         self.assertTrue(metadata["he36MouseMotion"])
         self.assertTrue(metadata["he36ScanStats"])
 
+    def test_rgb_metadata_matches_seven_profile_storage(self) -> None:
+        table = generator.parse_table()
+        text, _, _ = generator.render_metadata(
+            table, persistent=True, foundation=True, rgb_effects=True,
+            transport_diagnostics=True, usb_status_pages=True, lighting_policy=True)
+        payload = text.split("#define KEYBOARD_METADATA", 1)[1]
+        data = bytes(int(x, 16) for x in re.findall(r"0x([0-9A-F]{2})", payload))
+        meta = json.loads(gzip.decompress(data))
+        self.assertEqual(meta["numProfiles"], 7)
+        self.assertEqual(meta["defaultKeymaps"], [generator.default_keymaps(table)[:3]] * 7)
+        for capability in ("he36ProfileNames", "he36AdcTuning", "he36UsbStatusPages",
+                           "he36TransportDiagnostics", "he36LightingPolicy",
+                           "he36Foundation", "he36PersistentSettings"):
+            self.assertTrue(meta[capability])
+
     def test_committed_generated_headers_are_current(self) -> None:
         result = subprocess.run(
             [sys.executable, str(GENERATOR_PATH), "--check"],

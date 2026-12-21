@@ -10,6 +10,7 @@
 #include "he36_settings.h"
 #endif
 
+#ifndef HE36_SEVEN_PROFILES
 uint8_t wl_cache[WL_VIRTUAL_SIZE];
 
 static bool range_ok(uint32_t addr, uint32_t len)
@@ -60,3 +61,5 @@ bool wear_leveling_write(uint32_t addr, const void *buf, uint32_t len)
     }
     return true;
 }
+
+#endif

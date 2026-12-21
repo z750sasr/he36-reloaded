@@ -16,15 +16,26 @@
 #include "xinput.h"
 #include "lib/usqrt.h"
 
+#ifdef HE36_INPUT_BENCH
+#undef assert
+#define assert(expr) do { if (!(expr)) __builtin_trap(); } while (0)
+#endif
+
+#ifdef HE36_SEVEN_PROFILES
+#include "he36_settings.h"
+void he36_settings_init(void) {}
+void he36_settings_changed(void) {}
+#else
 static eeconfig_t config;
 const eeconfig_t *eeconfig = &config;
 const eeconfig_profile_t *he36_saved_fifth_profile;
+#endif
 bool he36_input_suppressed;
 static uint16_t raw[NUM_KEYS];
 static uint32_t now;
 static bool calibrating;
 static bool connected;
-static bool busy;
+static bool busy, refuse_claim, refuse_submit;
 static hid_nkro_kb_report_t keyboard;
 static hid_mouse_report_t mouse;
 static uint16_t consumer, system_usage;
@@ -46,6 +57,7 @@ uint8_t he36_mouse_speed(uint8_t profile) { (void)profile; return 2; }
 bool command_enqueue(const uint8_t *buffer, uint16_t size)
 { (void)buffer; (void)size; return false; }
 
+#ifndef HE36_SEVEN_PROFILES
 bool wear_leveling_write(uint32_t address, const void *data, uint32_t size)
 {
     assert(address + size <= sizeof(config));
@@ -53,8 +65,15 @@ bool wear_leveling_write(uint32_t address, const void *data, uint32_t size)
     return true;
 }
 
+#endif
+
 bool tud_mounted(void) { return connected; }
 bool tud_suspended(void) { return false; }
+#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
+#include "he36_usb_polling.h"
+bool tud_task_event_ready(void) { return false; }
+uint8_t he36_usb_polling_interval(bool high_speed) { (void)high_speed; return 1; }
+#endif
 bool tud_hid_n_ready(uint8_t instance) { (void)instance; return connected && !busy; }
 bool tud_hid_n_report(uint8_t instance, uint8_t id, const void *report, uint16_t size)
 {
@@ -97,12 +116,13 @@ bool usbd_open_edpt_pair(uint8_t port, const uint8_t *descriptors, uint8_t count
 bool usbd_edpt_busy(uint8_t port, uint8_t endpoint)
 { assert(port == 0 && endpoint == 0x84); return busy; }
 bool usbd_edpt_claim(uint8_t port, uint8_t endpoint)
-{ return !usbd_edpt_busy(port, endpoint); }
+{ return !refuse_claim && !usbd_edpt_busy(port, endpoint); }
 bool usbd_edpt_release(uint8_t port, uint8_t endpoint)
 { return !usbd_edpt_busy(port, endpoint); }
 bool usbd_edpt_xfer(uint8_t port, uint8_t endpoint, uint8_t *data, uint16_t size)
 {
     assert(!usbd_edpt_busy(port, endpoint) && size == sizeof(gamepad));
+    if (refuse_submit) return false;
     memcpy(&gamepad, data, size);
     gamepad_buffer = data;
     ++gamepad_packets;
@@ -134,13 +154,55 @@ static void attach(void)
 
 static void run(void)
 {
+#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
+    const unsigned submitted = keyboard_packets;
+#endif
     ++now;
     layout_task();
     xinput_task();
+#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
+    if (submitted != keyboard_packets)
+        tud_hid_report_complete_cb(USB_ITF_KEYBOARD, (const uint8_t *)&keyboard, sizeof(keyboard));
+#endif
 }
 
+#ifdef HE36_INPUT_BENCH
+/* Entry point for tools/bench_input.py. Each mode starts in a fresh emulator. */
+void exercise(unsigned step)
+{
+    if (step < 3) {
+        config.options.xinput_enabled = step != 0;
+        config.profiles[0].gamepad_options = (gamepad_options_t)DEFAULT_GAMEPAD_OPTIONS;
+        config.profiles[0].keymap[0][0] = KC_A;
+        if (step == 2)
+            for (unsigned i = 0; i < 4; ++i)
+                config.profiles[0].gamepad_buttons[i] = GP_BUTTON_LS_UP + i;
+        hid_init();
+        xinput_init();
+        layout_init();
+        attach();
+        if (!step)
+            driver()->reset(0);
+        for (unsigned i = 0; i < 4; ++i)
+            run();
+        return;
+    }
+    if (step == 4)
+        ++now;
+    if (step == 5) {
+        key_matrix[0].is_pressed = true;
+        key_matrix[0].distance = 175;
+#ifndef HE36_INPUT_BASELINE
+        layout_matrix_changed();
+#endif
+    }
+    layout_task();
+    xinput_task();
+}
+#else
 static void set_key(unsigned key, bool held)
 {
+    layout_matrix_changed();
     key_matrix[key].is_pressed = held;
     key_matrix[key].distance = held ? 165 : 0;
 }
@@ -157,6 +219,208 @@ static bool has_key(uint8_t code)
     return (keyboard.bitmap[usage / 8] & (1u << (usage & 7u))) != 0;
 }
 
+#ifdef HE36_SEVEN_PROFILES
+#include "command_staging.h"
+static void test_fragmented_edits(void)
+{
+    /* Populate all but one draft block away from the destination. */
+    assert(eeconfig_reset());
+    for (unsigned b = 0; b < 127; ++b) {
+        const unsigned pos = offsetof(eeconfig_t, profiles[b / 39]) + (b % 39) * 32;
+        uint8_t value;
+        assert(wear_leveling_read(pos, &value, 1));
+        value ^= 0x80;
+        assert(wear_leveling_write(pos, &value, 1));
+    }
+    command_out_staged_profile_t reply;
+    command_in_staged_profile_t in = {.profile = 6, .len = 3};
+    memset(in.data, 0xa1, sizeof(in.data));
+    eeconfig_profile_t before, after;
+    he36_read_profile(6, &before);
+    assert(command_staged_transfer(COMMAND_SET_MACROS, &in, &reply));
+    in.offset = 3;
+    in.len = 53;
+    memset(in.data, 0xb2, sizeof(in.data));
+    assert(!command_staged_transfer(COMMAND_SET_MACROS, &in, &reply));
+    assert(he36_draft_full());
+    he36_read_profile(6, &after);
+    assert(!memcmp(&before, &after, sizeof(before)));
+    assert(eeconfig_reset_profile(2));
+    assert(command_staged_transfer(COMMAND_SET_MACROS, &in, &reply));
+    in.offset = 0;
+    assert(command_staged_transfer(COMMAND_GET_MACROS, &in, &reply));
+    for (unsigned i = 0; i < 56; ++i)
+        assert(reply.data[i] == (i < 3 ? 0xa1 : 0xb2));
+    assert(command_staged_transfer(COMMAND_GET_ADVANCED_KEYS, &in, &reply));
+    assert(!memcmp(reply.data, before.advanced_keys, reply.len));
+    in.len = 39;
+    assert(command_staged_transfer(COMMAND_SET_ADVANCED_KEYS, &in, &reply));
+    in.offset = 39;
+    in.len = 1;
+    assert(command_staged_transfer(COMMAND_SET_ADVANCED_KEYS, &in, &reply));
+    in.offset = 0;
+    assert(command_staged_transfer(COMMAND_GET_ADVANCED_KEYS, &in, &reply));
+    for (unsigned i = 0; i < 40; ++i)
+        assert(reply.data[i] == 0xb2);
+    assert(command_staged_transfer(COMMAND_GET_MACROS, &in, &reply));
+    assert(reply.data[0] == 0xa1 && reply.data[3] == 0xb2);
+    in.offset = 1;
+    assert(!command_staged_transfer(COMMAND_SET_MACROS, &in, &reply));
+    in.offset = sizeof(before.macros) - 1;
+    assert(command_staged_transfer(COMMAND_GET_MACROS, &in, &reply) && reply.len == 1);
+    in.offset++;
+    assert(!command_staged_transfer(COMMAND_GET_MACROS, &in, &reply));
+    in.offset = 0;
+    in.profile = NUM_PROFILES;
+    assert(!command_staged_transfer(COMMAND_SET_MACROS, &in, &reply));
+    puts("Fragmented settings, atomic rejection and readback checks passed");
+}
+
+#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
+static void test_macro_queued_edges(void)
+{
+    const unsigned p = eeconfig->current_profile;
+    const uint8_t tick_rate = 1;
+    assert(EECONFIG_WRITE(profiles[p].tick_rate, &tick_rate));
+    const macro_node_t steps[] = {
+        {.action = MACRO_ACTION_TAP, .keycode = KC_X, .next = 1},
+        {.action = MACRO_ACTION_TAP, .keycode = KC_X, .next = 2},
+        {.action = MACRO_ACTION_PRESS, .keycode = KC_Y, .next = MACRO_NODE_NONE},
+    };
+    assert(EECONFIG_WRITE_N(profiles[p].macros, steps, sizeof(steps)));
+    layout_load_advanced_keys();
+    for (unsigned i = 0; i < 4; ++i)
+        run();
+    const unsigned before = keyboard_packets;
+    busy = true;
+    sample(1, true);
+    sample(1, false);
+    /* Resume before the configured four-millisecond stale-input barrier. */
+    assert(keyboard_packets == before);
+    busy = false;
+    /* Two identical taps must have a real intervening key-up, and even
+     * the trailing zero-delay PRESS needs its own down/up pair. */
+    for (unsigned i = 0; i < 6; ++i) {
+        run();
+        assert(keyboard_packets == before + i + 1);
+        assert(has_key(KC_X) == (i == 0 || i == 2));
+        assert(has_key(KC_Y) == (i == 4));
+    }
+    run();
+    assert(keyboard_packets == before + 6);
+
+    /* Only keyboard reports have a transition queue. Other report classes
+     * need one pass to submit their press even with a one-tick TAP. */
+    const uint8_t taps[] = {SP_MOUSE_BUTTON_1, KC_AUDIO_MUTE, KC_SYSTEM_SLEEP};
+    for (unsigned i = 0; i < sizeof(taps); ++i) {
+        const macro_node_t tap = {.action = MACRO_ACTION_TAP, .keycode = taps[i],
+                                  .next = MACRO_NODE_NONE};
+        assert(EECONFIG_WRITE(profiles[p].macros[0], &tap));
+        layout_load_advanced_keys();
+        sample(1, true);
+        const uint16_t down = i == 0 ? mouse.buttons : i == 1 ? consumer : system_usage;
+        assert(down == keycode_to_hid[taps[i]]);
+        sample(1, false);
+        assert(!mouse.buttons && !consumer && !system_usage);
+        run();
+    }
+}
+#endif
+
+int main(void)
+{
+    wear_leveling_init();
+    eeconfig_init();
+    const eeconfig_options_t options = {.xinput_enabled = true};
+    assert(EECONFIG_WRITE(options, &options));
+    for (unsigned p = 0; p < NUM_PROFILES; ++p) {
+        const uint8_t letter = KC_A + p;
+        const uint8_t next = SP_PROFILE_NEXT;
+        const uint8_t last = PF(NUM_PROFILES - 1), swap = SP_PROFILE_SWAP;
+        const uint8_t unused = PF(NUM_PROFILES);
+        const uint8_t button = GP_BUTTON_A;
+        const advanced_key_t macro = {.type = AK_TYPE_MACRO, .key = 1, .macro = {.head = 0}};
+        const macro_node_t first = {.action = MACRO_ACTION_PRESS, .keycode = KC_Z,
+                                     .delay = 4, .next = 1};
+        const macro_node_t second = {.action = MACRO_ACTION_TAP, .keycode = KC_X,
+                                      .next = MACRO_NODE_NONE};
+        assert(EECONFIG_WRITE(profiles[p].keymap[0][0], &letter));
+        assert(EECONFIG_WRITE(profiles[p].keymap[0][32], &unused));
+        assert(EECONFIG_WRITE(profiles[p].keymap[0][33], &last));
+        assert(EECONFIG_WRITE(profiles[p].keymap[0][34], &swap));
+        assert(EECONFIG_WRITE(profiles[p].keymap[0][35], &next));
+        assert(EECONFIG_WRITE(profiles[p].gamepad_buttons[0], &button));
+        assert(EECONFIG_WRITE(profiles[p].advanced_keys[31], &macro));
+        assert(EECONFIG_WRITE(profiles[p].macros[0], &first));
+        assert(EECONFIG_WRITE(profiles[p].macros[1], &second));
+    }
+    hid_init();
+    xinput_init();
+    layout_init();
+    attach();
+    for (unsigned i = 0; i < 2 * NUM_PROFILES; ++i) {
+        const unsigned p = i % NUM_PROFILES;
+        assert(eeconfig->current_profile == p);
+        assert(CURRENT_PROFILE.keymap[0][0] == KC_A + p);
+        sample(0, true);
+        assert(has_key(KC_A + p) && gamepad.buttons == XINPUT_BUTTON_A);
+        sample(1, true);
+        assert(has_key(KC_Z));
+        busy = true;
+        sample(35, true);
+        assert(eeconfig->current_profile == (p + 1) % NUM_PROFILES);
+        busy = false;
+        for (unsigned j = 0; j < 8; ++j) {
+            run();
+            assert(!has_key(KC_A + p) && !has_key(KC_Z) && !has_key(KC_X));
+            assert(!gamepad.buttons && eeconfig->current_profile == (p + 1) % NUM_PROFILES);
+        }
+        sample(0, false);
+        sample(1, false);
+        sample(35, false);
+        /* Slot 31 must run on idle passes, independent of the switch.
+         * A second press during playback must not restart the delay. */
+        sample(1, true);
+        sample(1, false);
+        sample(1, true);
+        run();
+        assert(has_key(KC_Z) && !has_key(KC_X));
+        run();
+        assert(has_key(KC_Z) && has_key(KC_X));
+        for (unsigned tick = 0; tick < DEFAULT_TICK_RATE + 2u; ++tick)
+            run();
+        assert(!has_key(KC_Z) && !has_key(KC_X));
+        sample(1, false);
+        sample(1, true);
+        assert(has_key(KC_Z));
+        sample(1, false);
+        for (unsigned tick = 0; tick < 3; ++tick)
+            run();
+        assert(has_key(KC_Z) && has_key(KC_X));
+        for (unsigned tick = 0; tick < DEFAULT_TICK_RATE + 2u; ++tick)
+            run();
+        assert(!has_key(KC_Z) && !has_key(KC_X));
+    }
+    sample(33, true);
+    sample(33, false);
+    assert(eeconfig->current_profile == NUM_PROFILES - 1);
+    sample(32, true);
+    sample(32, false);
+    assert(eeconfig->current_profile == NUM_PROFILES - 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        sample(34, true);
+        sample(34, false);
+        assert(eeconfig->current_profile == (i ? NUM_PROFILES - 1 : 0));
+        assert(CURRENT_PROFILE.keymap[0][0] == KC_A + eeconfig->current_profile);
+    }
+#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
+    test_macro_queued_edges();
+#endif
+    test_fragmented_edits();
+    puts("Seven-profile unsaved mappings, macro cancellation, rearm and retry checks passed");
+    return 0;
+}
+#else
 static void begin_case(void)
 {
     memset(key_matrix, 0, sizeof(key_matrix));
@@ -287,15 +551,18 @@ static void test_gamepad(void)
     config.profiles[0].gamepad_buttons[2] = GP_BUTTON_LT;
     config.profiles[0].gamepad_buttons[3] = GP_BUTTON_LT;
     config.profiles[0].gamepad_buttons[5] = GP_BUTTON_RT;
+    layout_gamepad_changed();
     key_matrix[2].distance = 80;
     key_matrix[3].distance = 180;
     run();
     const unsigned high = gamepad.lz;
     key_matrix[5].distance = 210;
+    layout_distance_changed(5);
     run();
     const unsigned right = gamepad.rz;
     assert(right > 0 && gamepad.lz == high);
     key_matrix[3].distance = 0;
+    layout_distance_changed(3);
     run();
     assert(gamepad.lz > 0 && gamepad.lz < high && gamepad.rz == right);
     const unsigned left = gamepad.lz;
@@ -337,6 +604,7 @@ static void test_press_time_binding(void)
     run();
     assert(!has_key(KC_B) && !has_key(KC_C) && layout_get_current_layer() == 0);
     key_matrix[0].is_pressed = false; /* New threshold releases above rest. */
+    layout_matrix_changed();
     run();
     sample(0, true);
     assert(!has_key(KC_C));
@@ -354,24 +622,31 @@ static void test_virtual_inputs(void)
     profile->keymap[0][0] = KC_A;
     profile->advanced_keys[0] = (advanced_key_t){.type = AK_TYPE_MACRO, .key = 1,
                                                .macro = {.head = 0}};
-    profile->macros[0] = (macro_node_t){.action = MACRO_ACTION_PRESS, .keycode = KC_A, .next = 1};
+    profile->macros[0] = (macro_node_t){.action = MACRO_ACTION_PRESS, .keycode = KC_A,
+                                       .delay = 2, .next = 1};
     profile->macros[1] = (macro_node_t){.action = MACRO_ACTION_TAP, .keycode = KC_A,
-                                       .next = MACRO_NODE_NONE};
+                                       .delay = 3, .next = MACRO_NODE_NONE};
     layout_load_advanced_keys();
     sample(0, true);
     sample(1, true);
     assert(gamepad.buttons == XINPUT_BUTTON_A);
-    run();
-    run(); /* Macro's tap expires while its persistent A remains active. */
-    sample(0, false);
-    assert(has_key(KC_A));
     sample(1, false);
-    assert(!has_key(KC_A) && gamepad.buttons == 0);
+    assert(has_key(KC_A) && !gamepad.buttons);
+    sample(0, false);
+    run(); /* The tap expires, but the persistent macro owner is still down. */
+    assert(has_key(KC_A));
+    run();
+    assert(has_key(KC_A));
+    run();
+    assert(!has_key(KC_A));
     sample(0, true);
     sample(1, true);
     sample(1, false);
-    assert(has_key(KC_A));
+    for (unsigned i = 0; i < 6; ++i)
+        run();
+    assert(has_key(KC_A)); /* The physical owner outlives playback. */
     sample(0, false);
+    assert(!has_key(KC_A));
 
     begin_case();
     profile->keymap[0][0] = KC_A;
@@ -416,6 +691,174 @@ static void test_virtual_inputs(void)
     assert(!has_key(KC_A));
 }
 
+static void test_macro_one_shot(void)
+{
+    begin_case();
+    eeconfig_profile_t *p = &config.profiles[0];
+    p->advanced_keys[31] = (advanced_key_t){.type = AK_TYPE_MACRO, .key = 0,
+                                           .macro = {.head = 0}};
+    p->advanced_keys[0] = (advanced_key_t){.type = AK_TYPE_MACRO, .key = 1,
+                                          .macro = {.head = 2}};
+    p->macros[0] = (macro_node_t){.action = MACRO_ACTION_PRESS, .keycode = KC_A,
+                                  .delay = 4, .next = 1};
+    p->macros[1] = (macro_node_t){.action = MACRO_ACTION_RELEASE, .keycode = KC_A,
+                                  .next = MACRO_NODE_NONE};
+    p->macros[2] = (macro_node_t){.action = MACRO_ACTION_PRESS, .keycode = KC_A,
+                                  .delay = 6, .next = MACRO_NODE_NONE};
+    layout_load_advanced_keys();
+    now = UINT32_MAX - 2;
+    sample(0, true);
+    sample(0, false);
+    assert(has_key(KC_A));
+    sample(0, true); /* Active slot 31 ignores a new rising edge. */
+    sample(0, false);
+    assert(has_key(KC_A));
+    run();
+    assert(!has_key(KC_A));
+    run();
+    sample(0, true);
+    sample(1, true);
+    sample(0, false);
+    sample(1, false);
+    for (unsigned i = 0; i < 3; ++i) {
+        run();
+        assert(has_key(KC_A)); /* Slot 0 still owns A after slot 31 releases. */
+    }
+    run();
+    assert(!has_key(KC_A));
+
+    /* A held trigger cannot replay a completed sequence. */
+    sample(1, true);
+    assert(has_key(KC_A));
+    for (unsigned i = 0; i < 6; ++i)
+        run();
+    assert(!has_key(KC_A));
+    const unsigned before = keyboard_packets;
+    for (unsigned i = 0; i < 12; ++i)
+        sample(1, true);
+    sample(1, false);
+    assert(keyboard_packets == before);
+    sample(1, true);
+    sample(1, false);
+    assert(has_key(KC_A));
+    advanced_key_clear();
+    run();
+    assert(!has_key(KC_A));
+
+    /* A completed terminal TAP needs no spare tick to become retriggerable. */
+    p->tick_rate = 2;
+    p->macros[0] = (macro_node_t){.action = MACRO_ACTION_TAP, .keycode = KC_X,
+                                  .next = MACRO_NODE_NONE};
+    for (unsigned n = 0; n < 3; ++n) {
+        sample(0, true);
+        assert(has_key(KC_X));
+        sample(0, false);
+        assert(!has_key(KC_X));
+    }
+}
+
+static void test_macro_and_other_timers(void)
+{
+    begin_case();
+    eeconfig_profile_t *p = &config.profiles[0];
+    p->advanced_keys[0] = (advanced_key_t){.type = AK_TYPE_MACRO, .key = 0,
+                                          .macro = {.head = 0}};
+    p->advanced_keys[1] = (advanced_key_t){.type = AK_TYPE_TAP_HOLD, .key = 1,
+        .tap_hold = {.tap_keycode = KC_B, .hold_keycode = KC_C, .tapping_term = 4}};
+    p->advanced_keys[2] = (advanced_key_t){.type = AK_TYPE_TOGGLE, .key = 2,
+        .toggle = {.keycode = KC_D, .tapping_term = 4}};
+    p->macros[0] = (macro_node_t){.action = MACRO_ACTION_TAP, .keycode = KC_A,
+                                  .delay = 6, .next = 1};
+    p->macros[1] = (macro_node_t){.action = MACRO_ACTION_PRESS, .keycode = KC_E,
+                                  .delay = 2, .next = MACRO_NODE_NONE};
+    layout_load_advanced_keys();
+    /* This fixture runs without a transition queue. Even a one-tick
+     * leading TAP must survive long enough to submit its first report. */
+    sample(0, true);
+    assert(has_key(KC_A));
+    sample(0, false);
+    assert(!has_key(KC_A));
+    sample(1, true);
+    sample(1, false);
+    assert(has_key(KC_B) && !has_key(KC_C));
+    sample(2, true);
+    sample(2, false);
+    assert(has_key(KC_D) && !has_key(KC_E));
+    run();
+    assert(has_key(KC_D) && has_key(KC_E));
+    run();
+    run();
+    assert(!has_key(KC_B) && !has_key(KC_C) && has_key(KC_D) && !has_key(KC_E));
+    sample(2, true);
+    sample(2, false);
+    assert(!has_key(KC_D));
+}
+
+static void test_macro_faults_and_limits(void)
+{
+    begin_case();
+    eeconfig_profile_t *p = &config.profiles[0];
+    p->advanced_keys[0] = (advanced_key_t){.type = AK_TYPE_MACRO, .key = 0,
+                                          .macro = {.head = 0}};
+    p->macros[0] = (macro_node_t){.action = MACRO_ACTION_PRESS, .keycode = KC_A,
+                                  .delay = 1, .next = 1};
+    p->macros[1] = (macro_node_t){.action = MACRO_ACTION_PRESS, .keycode = KC_LEFT_SHIFT,
+                                  .delay = 1, .next = 2};
+    layout_load_advanced_keys();
+    for (unsigned i = 0; i < 3; ++i) {
+        p->macros[1].next = i == 0 ? NUM_MACRO_NODES : 2;
+        p->macros[2].action = i == 1 ? MACRO_ACTION_NONE : MACRO_ACTION_COUNT;
+        sample(0, true);
+        sample(0, false);
+        assert(has_key(KC_A) && button_held(KC_LEFT_SHIFT));
+        run();
+        assert(!has_key(KC_A) && !button_held(KC_LEFT_SHIFT));
+    }
+    p->advanced_keys[0].macro.head = NUM_MACRO_NODES;
+    sample(0, true);
+    sample(0, false);
+    assert(!has_key(KC_A));
+    p->advanced_keys[0].macro.head = 0;
+
+    /* Every node is legal once. An attempted 65th step must stop rather
+     * than loop back, even though its node index is valid. */
+    for (unsigned i = 0; i < NUM_MACRO_NODES; ++i)
+        p->macros[i] = (macro_node_t){.action = MACRO_ACTION_PRESS,
+            .keycode = i == NUM_MACRO_NODES - 1 ? KC_B : KC_A, .delay = 1,
+            .next = (i + 1) % NUM_MACRO_NODES};
+    sample(0, true);
+    sample(0, false);
+    for (unsigned i = 2; i < NUM_MACRO_NODES; ++i)
+        run();
+    assert(has_key(KC_A) && has_key(KC_B));
+    run();
+    assert(!has_key(KC_A) && !has_key(KC_B));
+    p->macros[0].next = 0;
+    sample(0, true);
+    assert(has_key(KC_A));
+    sample(0, false);
+    for (unsigned i = 1; i < NUM_MACRO_NODES; ++i)
+        run();
+    assert(!has_key(KC_A));
+    p->macros[0].next = MACRO_NODE_NONE;
+    p->macros[0].delay = 0;
+    sample(0, true);
+    assert(has_key(KC_A));
+    run();
+    assert(!has_key(KC_A));
+    sample(0, false);
+    /* Simulate a millisecond boundary between starting the macro and
+     * servicing the same layout pass. The initial press must be observable. */
+    p->macros[0].delay = 1;
+    calibrating = true; /* Timer stub advances on every read. */
+    sample(0, true);
+    calibrating = false;
+    assert(has_key(KC_A));
+    sample(0, false);
+    assert(!has_key(KC_A));
+    puts("One-shot macro ownership, timer wrap, malformed chains and retrigger checks passed");
+}
+
 static void test_rapid_trigger(void)
 {
     begin_case();
@@ -442,6 +885,118 @@ static void test_rapid_trigger(void)
     }
     sample(0, false);
     assert(!has_key(KC_A));
+}
+
+static void test_idle_and_rearm(void)
+{
+    begin_case();
+    eeconfig_profile_t *p = &config.profiles[0];
+    const unsigned key = NUM_KEYS - 1u;
+    p->keymap[0][key] = KC_A;
+    config.profiles[1].keymap[0][key] = KC_B;
+    busy = true;
+    sample(key, true);
+    assert(!has_key(KC_A));
+    busy = false;
+    run(); /* No new input, but the pending HID transfer still needs service. */
+    assert(has_key(KC_A));
+    assert(layout_set_profile(1));
+    run();
+    assert(!has_key(KC_A) && !has_key(KC_B));
+    key_matrix[key].is_pressed = false;
+    layout_matrix_changed();
+    run();
+    key_matrix[key].distance = 8;
+    layout_distance_changed(key); /* Distance alone clears the rest guard. */
+    run();
+    sample(key, true);
+    assert(has_key(KC_B));
+    sample(key, false);
+
+    begin_case();
+    config.options.xinput_enabled = true;
+    p->gamepad_buttons[key] = GP_BUTTON_LT;
+    run();
+    unsigned n = gamepad_packets;
+    key_matrix[key].distance = 180;
+    layout_distance_changed(key);
+    refuse_claim = true;
+    run();
+    refuse_claim = false;
+    refuse_submit = true;
+    run();
+    assert(gamepad_packets == n);
+    refuse_submit = false;
+    run();
+    assert(gamepad_packets == n + 1 && gamepad.lz > 0);
+    const unsigned previous = gamepad.lz;
+    for (unsigned i = 0; i < 10; ++i)
+        run();
+    assert(gamepad_packets == n + 1);
+    assert(driver()->xfer_cb(0, 0x84, XFER_RESULT_SUCCESS, sizeof(gamepad)-1));
+    run();
+    assert(gamepad_packets == n + 2 && gamepad.lz == previous);
+    p->gamepad_buttons[key] = GP_BUTTON_RT;
+    layout_gamepad_changed();
+    run();
+    assert(!gamepad.lz && gamepad.rz == previous);
+    he36_input_suppressed = true;
+    run();
+    assert(!gamepad.rz);
+    he36_input_suppressed = false;
+    run();
+    assert(gamepad.rz == previous);
+    p->gamepad_buttons[key] = GP_BUTTON_NONE;
+    layout_gamepad_changed();
+    run();
+    assert(!gamepad.rz && !gamepad.lz);
+}
+
+static void test_advanced_idle(void)
+{
+    begin_case();
+    eeconfig_profile_t *p = &config.profiles[0];
+    p->advanced_keys[NUM_ADVANCED_KEYS - 1] = (advanced_key_t){
+        .type = AK_TYPE_TAP_HOLD, .key = 0,
+        .tap_hold = {.tap_keycode = KC_A, .hold_keycode = KC_B, .tapping_term = 3}};
+    p->advanced_keys[0] = (advanced_key_t){.type = AK_TYPE_TOGGLE, .key = 1,
+        .toggle = {.keycode = KC_C, .tapping_term = 2}};
+    layout_load_advanced_keys();
+    now = UINT32_MAX - 2;
+    sample(0, true);
+    sample(1, true);
+    run();
+    assert(!has_key(KC_B) && has_key(KC_C));
+    run(); /* Both timers expire across the millisecond wrap. */
+    assert(has_key(KC_B) && has_key(KC_C));
+    sample(1, false);
+    assert(!has_key(KC_C));
+    sample(0, false);
+    assert(!has_key(KC_B));
+    sample(0, true);
+    assert(layout_set_profile(1));
+    for (unsigned i = 0; i < 5; ++i)
+        run();
+    assert(!has_key(KC_A) && !has_key(KC_B));
+
+    begin_case();
+    p->keymap[0][0] = KC_A;
+    p->keymap[0][1] = KC_B;
+    p->advanced_keys[1] = (advanced_key_t){.type = AK_TYPE_NULL_BIND, .key = 0,
+        .null_bind = {.secondary_key = 1, .behavior = NB_BEHAVIOR_DISTANCE}};
+    layout_load_advanced_keys();
+    sample(0, true);
+    sample(1, true);
+    key_matrix[0].distance = 200;
+    layout_distance_changed(0);
+    run();
+    assert(has_key(KC_A) && !has_key(KC_B));
+    key_matrix[1].distance = 220;
+    layout_distance_changed(1);
+    run();
+    assert(!has_key(KC_A) && has_key(KC_B));
+    sample(0, false);
+    sample(1, false);
 }
 
 static void test_reconnect_and_fault(void)
@@ -613,8 +1168,15 @@ int main(void)
     test_gamepad_analog();
     test_press_time_binding();
     test_virtual_inputs();
+    test_macro_one_shot();
+    test_macro_and_other_timers();
+    test_macro_faults_and_limits();
     test_rapid_trigger();
+    test_idle_and_rearm();
+    test_advanced_idle();
     test_reconnect_and_fault();
     puts("Input ownership checks passed");
     return 0;
 }
+#endif
+#endif

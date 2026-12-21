@@ -1,5 +1,5 @@
 diff --git a/include/advanced_keys.h b/include/advanced_keys.h
-index ba5eb8c..26488e8 100644
+index ba5eb8c..dc97570 100644
 --- a/include/advanced_keys.h
 +++ b/include/advanced_keys.h
 @@ -34,8 +34,6 @@ typedef struct {
@@ -11,7 +11,7 @@ index ba5eb8c..26488e8 100644
    // Whether the key is bottomed out
    bool is_bottomed_out;
  } ak_state_dynamic_keystroke_t;
-@@ -85,9 +83,8 @@ typedef struct {
+@@ -85,21 +83,21 @@ typedef struct {
  //--------------------------------------------------------------------+
  
  #if !defined(MAX_MACRO_ACTIVE_KEYCODES)
@@ -23,8 +23,14 @@ index ba5eb8c..26488e8 100644
  #define MAX_MACRO_ACTIVE_KEYCODES 16
  #endif
  
-@@ -98,8 +95,8 @@ typedef struct {
-   uint16_t deferred_tap_ticks;
+ typedef struct {
+   // Time since we processed the current node
+   uint32_t since;
+-  // Ticks to wait for an in-progress deferred tap
+-  uint16_t deferred_tap_ticks;
++  // tick_rate and NUM_MACRO_NODES each fit in one byte.
++  uint8_t deferred_ticks;
++  uint8_t nodes_executed;
    // Current macro node
    macro_node_id_t current_node;
 -  // Number of active keycodes
@@ -34,6 +40,129 @@ index ba5eb8c..26488e8 100644
    // Active keycodes
    uint8_t active_keycodes[MAX_MACRO_ACTIVE_KEYCODES];
  } ak_state_macro_t;
+diff --git a/include/command_staging.h b/include/command_staging.h
+new file mode 100644
+index 0000000..49389ec
+--- /dev/null
++++ b/include/command_staging.h
+@@ -0,0 +1,82 @@
++/*
++ * This program is free software: you can redistribute it and/or modify it under
++ * the terms of the GNU General Public License as published by the Free Software
++ * Foundation, either version 3 of the License, or (at your option) any later
++ * version.
++ *
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++ * FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
++ * details.
++ *
++ * You should have received a copy of the GNU General Public License along with
++ * this program. If not, see <https://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++#include "commands.h"
++#include "advanced_keys.h"
++#include "layout.h"
++
++static command_staged_buffer_t staged_buffer;
++
++static void command_reset_staged_buffer(void) {
++  staged_buffer.staged_id = COMMAND_STAGED_NONE;
++  staged_buffer.profile = 0;
++  staged_buffer.offset = 0;
++}
++
++/* A HID fragment may finish several nodes and leave one partial node.
++ * Submit the complete contiguous range in a single atomic draft edit.
++ * Keep the previous prefix on capacity failure for a same-offset retry. */
++static bool command_staged_transfer(uint8_t command,
++                                    const command_in_staged_profile_t *p,
++                                    command_out_staged_profile_t *out) {
++  const bool advanced = command == COMMAND_GET_ADVANCED_KEYS ||
++                        command == COMMAND_SET_ADVANCED_KEYS;
++  const unsigned staged_id = advanced ? COMMAND_STAGED_ADVANCED_KEYS : COMMAND_STAGED_MACROS;
++  const unsigned item = advanced ? sizeof(advanced_key_t) : sizeof(macro_node_t);
++  const unsigned size = item * (advanced ? NUM_ADVANCED_KEYS : NUM_MACRO_NODES);
++  if (p->profile >= NUM_PROFILES || p->offset >= size) {
++    command_reset_staged_buffer();
++    return false;
++  }
++  const unsigned start = advanced ? offsetof(eeconfig_t, profiles[p->profile].advanced_keys)
++                                  : offsetof(eeconfig_t, profiles[p->profile].macros);
++  if (command == COMMAND_GET_ADVANCED_KEYS || command == COMMAND_GET_MACROS) {
++    out->len = M_MIN(sizeof(out->data), size - p->offset);
++    return wear_leveling_read(start + p->offset, out->data, out->len);
++  }
++
++  const unsigned prefix = p->offset % item;
++  if (!prefix)
++    command_reset_staged_buffer();
++  if (!p->len || p->len > sizeof(p->data) || p->len > size - p->offset ||
++      (prefix && (staged_id != staged_buffer.staged_id ||
++                  p->profile != staged_buffer.profile ||
++                  p->offset != staged_buffer.offset))) {
++    command_reset_staged_buffer();
++    return false;
++  }
++
++  uint8_t bytes[sizeof(staged_buffer.raw_data) + sizeof(p->data)];
++  memcpy(bytes, staged_buffer.raw_data, prefix);
++  memcpy(bytes + prefix, p->data, p->len);
++  const unsigned tail = (prefix + p->len) % item;
++  const unsigned complete = prefix + p->len - tail;
++  if (complete) {
++    const bool active = p->profile == eeconfig->current_profile;
++    if (active)
++      advanced_key_clear();
++    const bool ok = wear_leveling_write(start + p->offset - prefix, bytes, complete);
++    if (active)
++      layout_load_advanced_keys();
++    if (!ok)
++      return false;
++  }
++  staged_buffer.staged_id = staged_id;
++  staged_buffer.profile = p->profile;
++  staged_buffer.offset = p->offset + p->len;
++  memcpy(staged_buffer.raw_data, bytes + complete, tail);
++  return true;
++}
+diff --git a/include/commands.h b/include/commands.h
+index 051fe54..67e12b0 100644
+--- a/include/commands.h
++++ b/include/commands.h
+@@ -235,14 +235,6 @@ typedef struct {
+   };
+ } command_staged_buffer_t;
+ 
+-typedef struct {
+-  uint8_t staged_id;
+-  command_in_staged_profile_t *p;
+-  uint32_t field_size;
+-  uint32_t item_size;
+-  bool (*write_func)(void);
+-} command_staged_write_t;
+-
+ //---------------------------------------------------------------------+
+ // Command API
+ //---------------------------------------------------------------------+
+diff --git a/include/common.h b/include/common.h
+index 6b477a0..1ab4031 100644
+--- a/include/common.h
++++ b/include/common.h
+@@ -19,7 +19,11 @@
+ // Firmware Version
+ //--------------------------------------------------------------------+
+ 
++#ifdef HE36_SEVEN_PROFILES
++#define FIRMWARE_VERSION 0x0109
++#else
+ #define FIRMWARE_VERSION 0x0108
++#endif
+ 
+ //--------------------------------------------------------------------+
+ // Common Headers
 diff --git a/include/deferred_actions.h b/include/deferred_actions.h
 index e7c3c85..d9219b5 100644
 --- a/include/deferred_actions.h
@@ -63,7 +192,7 @@ index e7c3c85..d9219b5 100644
  void deferred_action_process(void);
 +void deferred_action_cancel(uint16_t owner);
 diff --git a/include/eeconfig.h b/include/eeconfig.h
-index 47b443a..4027752 100644
+index 47b443a..f625a46 100644
 --- a/include/eeconfig.h
 +++ b/include/eeconfig.h
 @@ -60,9 +60,14 @@ typedef union __attribute__((packed)) {
@@ -82,11 +211,13 @@ index 47b443a..4027752 100644
    actuation_t actuation_map[NUM_KEYS];
    advanced_key_t advanced_keys[NUM_ADVANCED_KEYS];
    macro_node_t macros[NUM_MACRO_NODES];
-@@ -74,7 +79,11 @@ typedef struct __attribute__((packed)) {
+@@ -74,7 +79,13 @@ typedef struct __attribute__((packed)) {
  // Persistent configuration version. The size of the configuration must be
  // non-decreasing, so that the migration can assume that the new version is at
  // least as large as the previous version.
-+#ifdef HE36_RGB_EFFECTS
++#ifdef HE36_SEVEN_PROFILES
++#define EECONFIG_VERSION 0x0107
++#elif defined(HE36_RGB_EFFECTS)
 +#define EECONFIG_VERSION 0x0106
 +#else
  #define EECONFIG_VERSION 0x0105
@@ -94,8 +225,31 @@ index 47b443a..4027752 100644
  
  // Keyboard configuration
  // Whenever there is a change in the configuration, `EECONFIG_VERSION` must be
-@@ -113,7 +122,13 @@ _Static_assert(
+@@ -111,9 +122,37 @@ _Static_assert(
+     sizeof(eeconfig_t) <= WL_VIRTUAL_SIZE,
+     "Keyboard configuration size must be at most the virtual storage size.");
  
++#ifdef HE36_SEVEN_PROFILES
++// Only the global prefix and the active profile need contiguous SRAM.
++typedef struct __attribute__((packed)) {
++  uint32_t magic_start;
++  uint16_t version;
++  eeconfig_calibration_t calibration;
++  uint16_t bottom_out_threshold[NUM_KEYS];
++  eeconfig_options_t options;
++  uint8_t current_profile, last_non_default_profile;
++} he36_global_t;
++_Static_assert(sizeof(he36_global_t) == offsetof(eeconfig_t, profiles) &&
++               offsetof(he36_global_t, current_profile) == offsetof(eeconfig_t, current_profile),
++               "live header must match the journal");
++extern he36_global_t he36_globals;
++extern eeconfig_profile_t he36_current;
++#define eeconfig ((const he36_global_t *)&he36_globals)
++#define CURRENT_PROFILE (*(const eeconfig_profile_t *)&he36_current)
++void he36_read_profile(unsigned index, eeconfig_profile_t *out);
++bool he36_reset_profile(unsigned index);
++bool he36_draft_full(void);
++#else
  extern const eeconfig_t *eeconfig;
  
 +#ifdef HE36_RGB_EFFECTS
@@ -104,6 +258,7 @@ index 47b443a..4027752 100644
 +                           ? he36_saved_fifth_profile : &eeconfig->profiles[eeconfig->current_profile]))
 +#else
  #define CURRENT_PROFILE (eeconfig->profiles[eeconfig->current_profile])
++#endif
 +#endif
  
  //--------------------------------------------------------------------+
@@ -206,7 +361,7 @@ index d2e3c07..9becd63 100644
  #define MOMENTARY_LAYER_RANGE SP_MO_MIN... SP_MO_MAX
  #define PROFILE_RANGE SP_PF_MIN... SP_PF_MAX
 diff --git a/include/layout.h b/include/layout.h
-index b5f34e7..1df27e8 100644
+index b5f34e7..4bf170e 100644
 --- a/include/layout.h
 +++ b/include/layout.h
 @@ -16,6 +16,9 @@
@@ -219,15 +374,19 @@ index b5f34e7..1df27e8 100644
  
  //--------------------------------------------------------------------+
  // Layout API
-@@ -44,6 +47,7 @@ void layout_load_advanced_keys(void);
+@@ -44,6 +47,11 @@ void layout_load_advanced_keys(void);
   * @return None
   */
  void layout_task(void);
++/* Only foreground matrix publication and configuration writes set these. */
++void layout_matrix_changed(void);
++void layout_distance_changed(unsigned key);
++void layout_gamepad_changed(void);
 +uint8_t layout_get_current_layer(void);
  
  /**
   * @brief Manually register a key press
-@@ -64,3 +68,27 @@ void layout_register(uint8_t key, uint8_t keycode);
+@@ -64,3 +72,27 @@ void layout_register(uint8_t key, uint8_t keycode);
   * @return None
   */
  void layout_unregister(uint8_t key, uint8_t keycode);
@@ -333,10 +492,10 @@ index fb74323..86e195e 100644
  /**
   * @brief XInput task
 diff --git a/src/advanced_keys.c b/src/advanced_keys.c
-index 6bc56e8..6f243f8 100644
+index 6bc56e8..9841fca 100644
 --- a/src/advanced_keys.c
 +++ b/src/advanced_keys.c
-@@ -20,6 +20,9 @@
+@@ -20,9 +20,14 @@
  #include "hardware/hardware.h"
  #include "keycodes.h"
  #include "layout.h"
@@ -346,7 +505,12 @@ index 6bc56e8..6f243f8 100644
  #include "matrix.h"
  
  static advanced_key_state_t ak_states[NUM_ADVANCED_KEYS];
-@@ -49,7 +52,8 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
++_Static_assert(NUM_ADVANCED_KEYS <= 32, "advanced timer bitmap capacity");
++static uint32_t timer_mask;
+ 
+ static void advanced_key_null_bind_reset_state(ak_state_null_bind_t *state) {
+   state->is_pressed[0] = state->is_pressed[1] = false;
+@@ -49,7 +54,8 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
    case AK_EVENT_TYPE_RELEASE:
      if (state->is_pressed[index]) {
        // Also release the key if it is registered
@@ -356,7 +520,7 @@ index 6bc56e8..6f243f8 100644
        state->is_pressed[index] = false;
      }
      state->keycodes[index] = KC_NO;
-@@ -100,10 +104,12 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
+@@ -100,10 +106,12 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
    // Bind resolution.
    for (uint32_t i = 0; i < 2; i++) {
      if (is_pressed[i] & !state->is_pressed[i]) {
@@ -371,7 +535,7 @@ index 6bc56e8..6f243f8 100644
        state->is_pressed[i] = false;
      }
    }
-@@ -111,8 +117,6 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
+@@ -111,8 +119,6 @@ static void advanced_key_null_bind(const advanced_key_event_t *event) {
  
  static void advanced_key_dynamic_keystroke_reset_state(
      ak_state_dynamic_keystroke_t *state) {
@@ -380,7 +544,7 @@ index 6bc56e8..6f243f8 100644
    state->is_bottomed_out = false;
  }
  
-@@ -128,7 +132,7 @@ static void advanced_key_dynamic_keystroke(const advanced_key_event_t *event) {
+@@ -128,7 +134,7 @@ static void advanced_key_dynamic_keystroke(const advanced_key_event_t *event) {
        (key_matrix[event->key].distance >= dks->bottom_out_point);
    uint8_t event_type = event->type;
  
@@ -389,7 +553,7 @@ index 6bc56e8..6f243f8 100644
      event_type = AK_EVENT_TYPE_BOTTOM_OUT;
    else if ((event_type != AK_EVENT_TYPE_RELEASE) & !is_bottomed_out &
             state->is_bottomed_out)
-@@ -152,28 +156,27 @@ static void advanced_key_dynamic_keystroke(const advanced_key_event_t *event) {
+@@ -152,28 +158,27 @@ static void advanced_key_dynamic_keystroke(const advanced_key_event_t *event) {
      if (keycode == KC_NO || action == DKS_ACTION_HOLD)
        continue;
  
@@ -425,7 +589,7 @@ index 6bc56e8..6f243f8 100644
  static void advanced_key_tap_hold_reset_state(ak_state_tap_hold_t *state) {
    state->since = 0;
    state->stage = TAP_HOLD_STAGE_NONE;
-@@ -194,7 +197,11 @@ static void advanced_key_tap_hold(const advanced_key_event_t *event) {
+@@ -194,7 +199,11 @@ static void advanced_key_tap_hold(const advanced_key_event_t *event) {
  
    case AK_EVENT_TYPE_RELEASE:
      if (state->stage == TAP_HOLD_STAGE_TAP) {
@@ -437,7 +601,7 @@ index 6bc56e8..6f243f8 100644
            .type = DEFERRED_ACTION_TYPE_RELEASE,
            .key = event->key,
            .keycode = tap_hold->tap_keycode,
-@@ -202,9 +209,10 @@ static void advanced_key_tap_hold(const advanced_key_event_t *event) {
+@@ -202,9 +211,10 @@ static void advanced_key_tap_hold(const advanced_key_event_t *event) {
        if (deferred_action_push(&deferred_action))
          // We only perform the tap action if the release action was
          // successfully.
@@ -450,7 +614,7 @@ index 6bc56e8..6f243f8 100644
      state->stage = TAP_HOLD_STAGE_NONE;
      break;
  
-@@ -226,7 +234,8 @@ static void advanced_key_toggle(const advanced_key_event_t *event) {
+@@ -226,7 +236,8 @@ static void advanced_key_toggle(const advanced_key_event_t *event) {
  
    switch (event->type) {
    case AK_EVENT_TYPE_PRESS:
@@ -460,7 +624,7 @@ index 6bc56e8..6f243f8 100644
      state->is_toggled = !state->is_toggled;
      if (state->is_toggled) {
        state->since = timer_read();
-@@ -238,7 +247,7 @@ static void advanced_key_toggle(const advanced_key_event_t *event) {
+@@ -238,7 +249,7 @@ static void advanced_key_toggle(const advanced_key_event_t *event) {
  
    case AK_EVENT_TYPE_RELEASE:
      if (!state->is_toggled)
@@ -469,9 +633,13 @@ index 6bc56e8..6f243f8 100644
      state->stage = TOGGLE_STAGE_NONE;
      break;
  
-@@ -251,46 +260,57 @@ static void advanced_key_macro_reset_state(ak_state_macro_t *state) {
+@@ -249,99 +260,121 @@ static void advanced_key_toggle(const advanced_key_event_t *event) {
+ 
+ static void advanced_key_macro_reset_state(ak_state_macro_t *state) {
    state->since = 0;
-   state->deferred_tap_ticks = 0;
+-  state->deferred_tap_ticks = 0;
++  state->deferred_ticks = 0;
++  state->nodes_executed = 0;
    state->current_node = MACRO_NODE_NONE;
 -  state->num_active_keycodes = 0;
 +  state->tap_keycode = KC_NO;
@@ -482,19 +650,20 @@ index 6bc56e8..6f243f8 100644
 +  layout_unregister_owned(layout_advanced_owner(index, MAX_MACRO_ACTIVE_KEYCODES),
 +                          state->tap_keycode);
 +  state->tap_keycode = KC_NO;
++}
++
++static void advanced_key_macro_stop(ak_state_macro_t *state, uint8_t index) {
++  timer_mask &= ~(UINT32_C(1) << index);
++  advanced_key_macro_release_tap(state, index);
++  for (unsigned i = 0; i < MAX_MACRO_ACTIVE_KEYCODES; ++i)
++    layout_unregister_owned(layout_advanced_owner(index, i), state->active_keycodes[i]);
++  advanced_key_macro_reset_state(state);
  }
  
 -static void advanced_key_macro_add_active_keycode(ak_state_macro_t *state,
 -                                                  uint8_t keycode) {
 -  if (keycode == KC_NO ||
 -      state->num_active_keycodes >= MAX_MACRO_ACTIVE_KEYCODES)
-+static void advanced_key_macro_stop(ak_state_macro_t *state, uint8_t index) {
-+  advanced_key_macro_release_tap(state, index);
-+  for (unsigned i = 0; i < MAX_MACRO_ACTIVE_KEYCODES; ++i)
-+    layout_unregister_owned(layout_advanced_owner(index, i), state->active_keycodes[i]);
-+  advanced_key_macro_reset_state(state);
-+}
-+
 +static void advanced_key_macro_press(ak_state_macro_t *state, uint8_t index,
 +                                     uint8_t key, uint8_t keycode) {
 +  if (keycode == KC_NO)
@@ -548,12 +717,23 @@ index 6bc56e8..6f243f8 100644
 -
 -static void advanced_key_macro_run_step(ak_state_macro_t *state, uint8_t key,
 -                                        macro_node_id_t node_id) {
+-  if (node_id == MACRO_NODE_NONE || node_id >= NUM_MACRO_NODES) {
+-    state->current_node = MACRO_NODE_NONE;
 +static void advanced_key_macro_run_step(ak_state_macro_t *state, uint8_t index,
 +                                        uint8_t key, macro_node_id_t node_id) {
-   if (node_id == MACRO_NODE_NONE || node_id >= NUM_MACRO_NODES) {
-     state->current_node = MACRO_NODE_NONE;
++  // No valid chain visits more nodes than the profile contains.
++  if (node_id >= NUM_MACRO_NODES || state->nodes_executed >= NUM_MACRO_NODES) {
++    advanced_key_macro_stop(state, index);
      return;
-@@ -302,19 +322,18 @@ static void advanced_key_macro_run_step(ak_state_macro_t *state, uint8_t key,
+   }
+ 
+   const macro_node_t *node = &CURRENT_PROFILE.macros[node_id];
++  ++state->nodes_executed;
+   state->current_node = node_id;
+   state->since = timer_read();
++  // layout_task ticks on launch, before it submits the first report. Keep
++  // the first edge visible even for a zero-delay PRESS followed by RELEASE.
++  state->deferred_ticks = state->nodes_executed == 1;
  
    switch (node->action) {
    case MACRO_ACTION_PRESS:
@@ -569,33 +749,64 @@ index 6bc56e8..6f243f8 100644
 +    state->tap_keycode = node->keycode;
 +    layout_register_owned(layout_advanced_owner(index, MAX_MACRO_ACTIVE_KEYCODES),
 +                          key, node->keycode);
-+    state->deferred_tap_ticks = M_MAX(CURRENT_PROFILE.tick_rate, 1u);
++    state->deferred_ticks = M_MAX(CURRENT_PROFILE.tick_rate, 1u);
++    // Only keyboard and modifier transitions can be queued within one pass.
++    if (state->nodes_executed == 1 && state->deferred_ticks == 1
++#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
++        && !IS_KEYBOARD_KEYCODE(node->keycode) && !IS_MODIFIER_KEYCODE(node->keycode)
++#endif
++    )
++      state->deferred_ticks = 2;
      break;
  
    case MACRO_ACTION_RELEASE:
 -    layout_unregister(key, node->keycode);
 -    advanced_key_macro_remove_active_keycode(state, node->keycode);
 +    advanced_key_macro_release(state, index, node->keycode);
++    if (!node->delay && (node->next >= NUM_MACRO_NODES ||
++                         state->nodes_executed >= NUM_MACRO_NODES))
++      advanced_key_macro_stop(state, index);
      break;
  
    default:
-@@ -328,12 +347,12 @@ static void advanced_key_macro(const advanced_key_event_t *event) {
++    advanced_key_macro_stop(state, index);
+     break;
+   }
+ }
  
-   switch (event->type) {
-   case AK_EVENT_TYPE_PRESS:
+ static void advanced_key_macro(const advanced_key_event_t *event) {
+-  const macro_t *macro = &CURRENT_PROFILE.advanced_keys[event->ak_index].macro;
+-  ak_state_macro_t *state = &ak_states[event->ak_index].macro;
+-
+-  switch (event->type) {
+-  case AK_EVENT_TYPE_PRESS:
 -    advanced_key_macro_stop(state, event->key);
 -    advanced_key_macro_run_step(state, event->key, macro->head);
-+    advanced_key_macro_stop(state, event->ak_index);
-+    advanced_key_macro_run_step(state, event->ak_index, event->key, macro->head);
-     break;
- 
-   case AK_EVENT_TYPE_RELEASE:
+-    break;
+-
+-  case AK_EVENT_TYPE_RELEASE:
 -    advanced_key_macro_stop(state, event->key);
-+    advanced_key_macro_stop(state, event->ak_index);
-     break;
+-    break;
++  const uint8_t index = event->ak_index;
++  const uint32_t bit = UINT32_C(1) << index;
++  if (event->type != AK_EVENT_TYPE_PRESS || (timer_mask & bit))
++    return;
  
-   default:
-@@ -376,32 +395,7 @@ static void advanced_key_reset_states(void) {
+-  default:
+-    break;
+-  }
++  ak_state_macro_t *state = &ak_states[index].macro;
++  timer_mask |= bit;
++  advanced_key_macro_run_step(state, index, event->key,
++                              CURRENT_PROFILE.advanced_keys[index].macro.head);
+ }
+ 
+ static void advanced_key_reset_states(void) {
++  timer_mask = 0;
+   for (uint32_t i = 0; i < NUM_ADVANCED_KEYS; i++) {
+     const advanced_key_t *ak = &CURRENT_PROFILE.advanced_keys[i];
+     advanced_key_state_t *state = &ak_states[i];
+@@ -376,32 +409,7 @@ static void advanced_key_reset_states(void) {
  void advanced_key_init(void) { advanced_key_reset_states(); }
  
  void advanced_key_clear(void) {
@@ -629,7 +840,34 @@ index 6bc56e8..6f243f8 100644
    advanced_key_reset_states();
  }
  
-@@ -448,7 +442,8 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
+@@ -409,7 +417,14 @@ void advanced_key_process(const advanced_key_event_t *event) {
+   if (event->ak_index >= NUM_ADVANCED_KEYS)
+     return;
+ 
+-  switch (CURRENT_PROFILE.advanced_keys[event->ak_index].type) {
++  const uint8_t type = CURRENT_PROFILE.advanced_keys[event->ak_index].type;
++  if (event->type == AK_EVENT_TYPE_RELEASE && type != AK_TYPE_MACRO)
++    timer_mask &= ~(UINT32_C(1) << event->ak_index);
++  else if (event->type == AK_EVENT_TYPE_PRESS &&
++           (type == AK_TYPE_TAP_HOLD || type == AK_TYPE_TOGGLE))
++    timer_mask |= UINT32_C(1) << event->ak_index;
++
++  switch (type) {
+   case AK_TYPE_NULL_BIND:
+     advanced_key_null_bind(event);
+     break;
+@@ -436,7 +451,9 @@ void advanced_key_process(const advanced_key_event_t *event) {
+ }
+ 
+ void advanced_key_tick(bool has_non_tap_hold_press) {
+-  for (uint32_t i = 0; i < NUM_ADVANCED_KEYS; i++) {
++  /* Visit only pending timers, in the original increasing slot order. */
++  for (uint32_t pending = timer_mask; pending; pending &= pending - 1u) {
++    const unsigned i = (unsigned)__builtin_ctz(pending);
+     const advanced_key_t *ak = &CURRENT_PROFILE.advanced_keys[i];
+     advanced_key_state_t *state = &ak_states[i];
+ 
+@@ -448,9 +465,12 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
            ((has_non_tap_hold_press & ak->tap_hold.hold_on_other_key_press) ||
             // Otherwise, the key must be held for the tapping term.
             timer_elapsed(state->tap_hold.since) >= ak->tap_hold.tapping_term)) {
@@ -638,39 +876,91 @@ index 6bc56e8..6f243f8 100644
 +                              ak->tap_hold.hold_keycode);
          state->tap_hold.stage = TAP_HOLD_STAGE_HOLD;
        }
++      if (state->tap_hold.stage != TAP_HOLD_STAGE_TAP)
++        timer_mask &= ~(UINT32_C(1) << i);
        break;
-@@ -480,14 +475,16 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
-           if (state->macro.deferred_tap_ticks > 0) {
-             state->macro.deferred_tap_ticks--;
-             if (state->macro.deferred_tap_ticks == 0) {
+ 
+     case AK_TYPE_TOGGLE:
+@@ -462,48 +482,40 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
+         // Always toggle the key off when in normal behavior
+         state->toggle.is_toggled = false;
+       }
++      if (state->toggle.stage != TOGGLE_STAGE_TOGGLE)
++        timer_mask &= ~(UINT32_C(1) << i);
+       break;
+ 
+-    case AK_TYPE_MACRO:
+-      if (state->macro.current_node != MACRO_NODE_NONE &&
+-          state->macro.current_node < NUM_MACRO_NODES) {
+-        const macro_node_t *current_node =
+-            &CURRENT_PROFILE.macros[state->macro.current_node];
+-
+-        bool delay_elapsed =
+-            timer_elapsed(state->macro.since) >= current_node->delay;
+-        switch (current_node->action) {
+-        case MACRO_ACTION_TAP:
+-          // Run the next macro step in a different matrix scan than the one
+-          // that unregistered the key in the case of consecutive taps of the
+-          // same keycode.
+-          if (state->macro.deferred_tap_ticks > 0) {
+-            state->macro.deferred_tap_ticks--;
+-            if (state->macro.deferred_tap_ticks == 0) {
 -              layout_unregister(ak->key, current_node->keycode);
 -              advanced_key_macro_remove_active_keycode(&state->macro,
 -                                                       current_node->keycode);
+-            }
+-          } else if (state->macro.deferred_tap_ticks == 0 && delay_elapsed) {
+-            // Unlike other actions, we wait for both the delay and the
+-            // deferred tap ticks to elapse before running the next step.
+-            advanced_key_macro_run_step(&state->macro, ak->key,
+-                                        current_node->next);
+-          }
+-          break;
+-
+-        case MACRO_ACTION_PRESS:
+-        case MACRO_ACTION_RELEASE:
+-          if (delay_elapsed)
+-            advanced_key_macro_run_step(&state->macro, ak->key,
+-                                        current_node->next);
+-          break;
+-
+-        default:
+-          break;
++    case AK_TYPE_MACRO: {
++      ak_state_macro_t *macro = &state->macro;
++      if (macro->current_node >= NUM_MACRO_NODES) {
++        advanced_key_macro_stop(macro, i);
++        break;
++      }
++      const macro_node_t *node = &CURRENT_PROFILE.macros[macro->current_node];
++      if (node->action != MACRO_ACTION_TAP && node->action != MACRO_ACTION_PRESS &&
++          node->action != MACRO_ACTION_RELEASE) {
++        advanced_key_macro_stop(macro, i);
++        break;
++      }
++      if (macro->deferred_ticks) {
++        if (--macro->deferred_ticks == 0 && node->action == MACRO_ACTION_TAP) {
 +#ifdef HE36_USB_KEYBOARD_TRANSITION_QUEUE
-+              /* A one-tick macro may acquire and release within this pass. */
-+              hid_keyboard_commit();
++          // Preserve both transitions even if the tap started in this pass.
++          hid_keyboard_commit();
 +#endif
-+              advanced_key_macro_release_tap(&state->macro, i);
-             }
-           } else if (state->macro.deferred_tap_ticks == 0 && delay_elapsed) {
-             // Unlike other actions, we wait for both the delay and the
-             // deferred tap ticks to elapse before running the next step.
--            advanced_key_macro_run_step(&state->macro, ak->key,
-+            advanced_key_macro_run_step(&state->macro, i, ak->key,
-                                         current_node->next);
-           }
-           break;
-@@ -495,7 +492,7 @@ void advanced_key_tick(bool has_non_tap_hold_press) {
-         case MACRO_ACTION_PRESS:
-         case MACRO_ACTION_RELEASE:
-           if (delay_elapsed)
--            advanced_key_macro_run_step(&state->macro, ak->key,
-+            advanced_key_macro_run_step(&state->macro, i, ak->key,
-                                         current_node->next);
-           break;
++          advanced_key_macro_release_tap(macro, i);
++          if ((node->next >= NUM_MACRO_NODES || macro->nodes_executed >= NUM_MACRO_NODES) &&
++              timer_elapsed(macro->since) >= node->delay)
++            advanced_key_macro_stop(macro, i);
+         }
++        // Consecutive taps of one key need a report between them.
++        break;
+       }
++      if (timer_elapsed(macro->since) >= node->delay)
++        advanced_key_macro_run_step(macro, i, ak->key, node->next);
+       break;
++    }
  
+     default:
+       break;
 diff --git a/src/commands.c b/src/commands.c
-index f4d5e59..2539849 100644
+index f4d5e59..7d199b6 100644
 --- a/src/commands.c
 +++ b/src/commands.c
 @@ -14,13 +14,41 @@
@@ -715,23 +1005,161 @@ index f4d5e59..2539849 100644
  
  // Helper macro to verify command parameters
  #define COMMAND_VERIFY(cond)                                                   \
-@@ -38,6 +66,11 @@ static uint8_t in_buf[RAW_HID_EP_SIZE];
+@@ -37,128 +65,13 @@ static volatile bool command_response_pending;
+ static uint8_t in_buf[RAW_HID_EP_SIZE];
  static uint8_t out_buf[RAW_HID_EP_SIZE];
  
- command_staged_buffer_t staged_buffer;
+-command_staged_buffer_t staged_buffer;
 +#ifdef HE36_FOUNDATION_APP
 +static bool recovery_requested;
 +static bool recovery_ack_queued;
 +static uint32_t recovery_ack_time;
 +#endif
  
- static void command_reset_staged_buffer(void) {
-   staged_buffer.staged_id = COMMAND_STAGED_NONE;
-@@ -203,13 +236,23 @@ static void command_process(void) {
+-static void command_reset_staged_buffer(void) {
+-  staged_buffer.staged_id = COMMAND_STAGED_NONE;
+-  staged_buffer.profile = 0;
+-  staged_buffer.offset = 0;
+-}
+-
+-/**
+- * @brief Write the advanced key staged in `staged_buffer`
+- *
+- * Caller must make sure that the staged advanced key is in a valid state.
+- *
+- * @return `true` if the write was successful
+- */
+-static bool command_write_staged_advanced_key(void) {
+-  if (staged_buffer.staged_id != COMMAND_STAGED_ADVANCED_KEYS)
+-    return false;
+-
+-  const uint8_t profile = staged_buffer.profile;
+-  const uint8_t key_index = staged_buffer.offset / sizeof(advanced_key_t);
+-
+-  if (profile >= NUM_PROFILES || key_index >= NUM_ADVANCED_KEYS)
+-    return false;
+-
+-  if (profile == eeconfig->current_profile)
+-    advanced_key_clear();
+-
+-  const bool success = EECONFIG_WRITE_N(
+-      profiles[profile].advanced_keys[key_index],
+-      &staged_buffer.data.advanced_key, sizeof(advanced_key_t));
+-
+-  if (profile == eeconfig->current_profile)
+-    layout_load_advanced_keys();
+-
+-  return success;
+-}
+-
+-/**
+- * @brief Write the macro node staged in `staged_buffer`
+- *
+- * Caller must make sure that the staged macro node is in a valid state.
+- *
+- * @return `true` if the write was successful
+- */
+-static bool command_write_staged_macro(void) {
+-  if (staged_buffer.staged_id != COMMAND_STAGED_MACROS)
+-    return false;
+-
+-  const uint8_t profile = staged_buffer.profile;
+-  const uint8_t node_id = staged_buffer.offset / sizeof(macro_node_t);
+-
+-  if (profile >= NUM_PROFILES || node_id >= NUM_MACRO_NODES)
+-    return false;
+-
+-  if (profile == eeconfig->current_profile)
+-    advanced_key_clear();
+-
+-  const bool success =
+-      EECONFIG_WRITE_N(profiles[profile].macros[node_id],
+-                       &staged_buffer.data.macro_node, sizeof(macro_node_t));
+-
+-  if (profile == eeconfig->current_profile)
+-    layout_load_advanced_keys();
+-
+-  return success;
+-}
+-
+-/**
+- * @brief Stage the staged protocol payload to be written at a later time to
+- * prevent partial writes to the persistent configuration
+- *
+- * @return `true` if the stage was successful
+- */
+-__attribute__((always_inline)) static inline bool
+-command_stage_write(const command_staged_write_t args) {
+-  const uint8_t staged_id = args.staged_id;
+-  const command_in_staged_profile_t *p = args.p;
+-  const uint32_t field_size = args.field_size;
+-  const uint32_t item_size = args.item_size;
+-  bool (*write_func)(void) = args.write_func;
+-
+-  if (p->offset + p->len > field_size || p->len > M_ARRAY_SIZE(p->data) ||
+-      p->len == 0)
+-    goto fail;
+-
+-  if (p->offset % item_size == 0) {
+-    // It is always safe to start staging at the beginning of an item.
+-    staged_buffer.staged_id = staged_id;
+-    staged_buffer.profile = p->profile;
+-    staged_buffer.offset = p->offset;
+-  }
+-
+-  if (staged_id != staged_buffer.staged_id ||
+-      p->offset != staged_buffer.offset || p->profile != staged_buffer.profile)
+-    // Unexpected staged id, write offset, or profile mismatch.
+-    goto fail;
+-
+-  for (uint32_t i = 0; i < p->len;) {
+-    const uint32_t current_item_offset = staged_buffer.offset % item_size;
+-    const uint32_t write_len =
+-        M_MIN(p->len - i, item_size - current_item_offset);
+-
+-    memcpy(staged_buffer.raw_data + current_item_offset, p->data + i,
+-           write_len);
+-
+-    if (p->len - i >= item_size - current_item_offset) {
+-      const bool success = write_func();
+-      if (!success)
+-        goto fail;
+-    }
+-
+-    staged_buffer.offset += write_len;
+-    i += write_len;
+-  }
+-
+-  return true;
+-
+-fail:
+-  command_reset_staged_buffer();
+-  return false;
+-}
++#include "command_staging.h"
+ 
+ void command_init(void) {
+   command_request_pending = false;
+@@ -184,7 +97,13 @@ bool command_enqueue(const uint8_t *buf, uint16_t len) {
+  *
+  * @return None
+  */
++#define READ_FIELD(dst, field, offset, len)                                    \
++  wear_leveling_read(offsetof(eeconfig_t, profiles[p->profile].field) +         \
++                         (offset), (dst), (len))
+ static void command_process(void) {
++#ifdef HE36_SEVEN_PROFILES
++  (void)he36_draft_full(); // clear any previous one-shot cache error
++#endif
+   const command_in_buffer_t *in = (const command_in_buffer_t *)in_buf;
+   command_out_buffer_t *out = (command_out_buffer_t *)out_buf;
+ 
+@@ -203,13 +122,24 @@ static void command_process(void) {
      break;
    }
    case COMMAND_FACTORY_RESET: {
 -    advanced_key_clear();
++    command_reset_staged_buffer();
 +    layout_release_inputs();
      success = eeconfig_reset();
 +#ifdef HE36_RGB_EFFECTS
@@ -752,7 +1180,7 @@ index f4d5e59..2539849 100644
      break;
    }
    case COMMAND_ANALOG_INFO: {
-@@ -242,7 +285,17 @@ static void command_process(void) {
+@@ -242,7 +172,17 @@ static void command_process(void) {
      break;
    }
    case COMMAND_SET_OPTIONS: {
@@ -770,9 +1198,12 @@ index f4d5e59..2539849 100644
      break;
    }
    case COMMAND_RESET_PROFILE: {
-@@ -251,8 +304,12 @@ static void command_process(void) {
+@@ -250,9 +190,15 @@ static void command_process(void) {
+ 
      COMMAND_VERIFY(p->profile < NUM_PROFILES);
  
++    if (staged_buffer.profile == p->profile)
++      command_reset_staged_buffer();
      if (p->profile == eeconfig->current_profile)
 -      advanced_key_clear();
 +      layout_release_inputs();
@@ -784,16 +1215,36 @@ index f4d5e59..2539849 100644
      if (p->profile == eeconfig->current_profile)
        layout_load_advanced_keys();
      break;
-@@ -264,7 +321,7 @@ static void command_process(void) {
+@@ -263,10 +209,14 @@ static void command_process(void) {
+     COMMAND_VERIFY(p->profile < NUM_PROFILES);
      COMMAND_VERIFY(p->src_profile < NUM_PROFILES);
  
++    if (staged_buffer.profile == p->profile)
++      command_reset_staged_buffer();
      if (p->profile == eeconfig->current_profile)
 -      advanced_key_clear();
+-    success = EECONFIG_WRITE(profiles[p->profile],
+-                             &eeconfig->profiles[p->src_profile]);
 +      layout_release_inputs();
-     success = EECONFIG_WRITE(profiles[p->profile],
-                              &eeconfig->profiles[p->src_profile]);
++    eeconfig_profile_t copy;
++    success = wear_leveling_read(offsetof(eeconfig_t, profiles[p->src_profile]),
++                                 &copy, sizeof(copy)) &&
++              EECONFIG_WRITE(profiles[p->profile], &copy);
      if (p->profile == eeconfig->current_profile)
-@@ -300,9 +357,19 @@ static void command_process(void) {
+       layout_load_advanced_keys();
+     break;
+@@ -278,8 +228,8 @@ static void command_process(void) {
+     COMMAND_VERIFY(p->layer < NUM_LAYERS);
+     COMMAND_VERIFY(p->offset < NUM_KEYS);
+ 
+-    memcpy(out->keymap,
+-           eeconfig->profiles[p->profile].keymap[p->layer] + p->offset,
++    success = READ_FIELD(out->keymap, keymap[p->layer],
++           p->offset * sizeof(out->keymap[0]),
+            M_MIN(M_ARRAY_SIZE(out->keymap), (uint32_t)(NUM_KEYS - p->offset)) *
+                sizeof(uint8_t));
+     break;
+@@ -300,9 +250,19 @@ static void command_process(void) {
      break;
    }
    case COMMAND_SAVE_CALIBRATION_THRESHOLD: {
@@ -813,7 +1264,7 @@ index f4d5e59..2539849 100644
        if (key_matrix[i].adc_bottom_out_value < key_matrix[i].adc_rest_value)
          bottom_out_threshold[i] = 0;
        else
-@@ -310,6 +377,7 @@ static void command_process(void) {
+@@ -310,6 +270,7 @@ static void command_process(void) {
              key_matrix[i].adc_bottom_out_value - key_matrix[i].adc_rest_value;
      }
      success = EECONFIG_WRITE(bottom_out_threshold, bottom_out_threshold);
@@ -821,8 +1272,130 @@ index f4d5e59..2539849 100644
      break;
    }
      //--------------------------------------------------------------------+
-@@ -469,6 +537,194 @@ static void command_process(void) {
+@@ -334,8 +295,8 @@ static void command_process(void) {
+     COMMAND_VERIFY(p->profile < NUM_PROFILES);
+     COMMAND_VERIFY(p->offset < NUM_KEYS);
+ 
+-    memcpy(out->actuation_map,
+-           eeconfig->profiles[p->profile].actuation_map + p->offset,
++    success = READ_FIELD(out->actuation_map, actuation_map,
++           p->offset * sizeof(out->actuation_map[0]),
+            M_MIN(M_ARRAY_SIZE(out->actuation_map),
+                  (uint32_t)(NUM_KEYS - p->offset)) *
+                sizeof(actuation_t));
+@@ -353,70 +314,19 @@ static void command_process(void) {
+                                p->actuation_map, sizeof(actuation_t) * p->len);
+     break;
+   }
+-  case COMMAND_GET_ADVANCED_KEYS: {
+-    const command_in_staged_profile_t *p = &in->staged_profile;
+-    const uint32_t advanced_keys_size =
+-        sizeof(eeconfig->profiles[p->profile].advanced_keys);
+-
+-    COMMAND_VERIFY(p->profile < NUM_PROFILES);
+-    COMMAND_VERIFY(p->offset < advanced_keys_size);
+-
+-    out->staged_profile.len = M_MIN(M_ARRAY_SIZE(out->staged_profile.data),
+-                                    advanced_keys_size - p->offset);
+-    memcpy(out->staged_profile.data,
+-           (const uint8_t *)eeconfig->profiles[p->profile].advanced_keys +
+-               p->offset,
+-           out->staged_profile.len);
++  case COMMAND_GET_ADVANCED_KEYS:
++  case COMMAND_SET_ADVANCED_KEYS:
++  case COMMAND_GET_MACROS:
++  case COMMAND_SET_MACROS:
++    success = command_staged_transfer(in->command_id, &in->staged_profile,
++                                      &out->staged_profile);
+     break;
+-  }
+-  case COMMAND_SET_ADVANCED_KEYS: {
+-    const command_in_staged_profile_t *p = &in->staged_profile;
+-
+-    COMMAND_VERIFY(p->profile < NUM_PROFILES);
+-
+-    success = command_stage_write((command_staged_write_t){
+-        .staged_id = COMMAND_STAGED_ADVANCED_KEYS,
+-        .p = (command_in_staged_profile_t *)p,
+-        .field_size = sizeof(eeconfig->profiles[p->profile].advanced_keys),
+-        .item_size = sizeof(advanced_key_t),
+-        .write_func = command_write_staged_advanced_key,
+-    });
+-    break;
+-  }
+-  case COMMAND_GET_MACROS: {
+-    const command_in_staged_profile_t *p = &in->staged_profile;
+-    const uint32_t macros_size = sizeof(eeconfig->profiles[p->profile].macros);
+-
+-    COMMAND_VERIFY(p->profile < NUM_PROFILES);
+-    COMMAND_VERIFY(p->offset < macros_size);
+-
+-    out->staged_profile.len =
+-        M_MIN(M_ARRAY_SIZE(out->staged_profile.data), macros_size - p->offset);
+-    memcpy(out->staged_profile.data,
+-           (const uint8_t *)eeconfig->profiles[p->profile].macros + p->offset,
+-           out->staged_profile.len);
+-    break;
+-  }
+-  case COMMAND_SET_MACROS: {
+-    const command_in_staged_profile_t *p = &in->staged_profile;
+-
+-    COMMAND_VERIFY(p->profile < NUM_PROFILES);
+-
+-    success = command_stage_write((command_staged_write_t){
+-        .staged_id = COMMAND_STAGED_MACROS,
+-        .p = (command_in_staged_profile_t *)p,
+-        .field_size = sizeof(eeconfig->profiles[p->profile].macros),
+-        .item_size = sizeof(macro_node_t),
+-        .write_func = command_write_staged_macro,
+-    });
+-    break;
+-  }
+   case COMMAND_GET_TICK_RATE: {
+     const command_in_tick_rate_t *p = &in->tick_rate;
+ 
+     COMMAND_VERIFY(p->profile < NUM_PROFILES);
+ 
+-    out->tick_rate = eeconfig->profiles[p->profile].tick_rate;
++    success = READ_FIELD(&out->tick_rate, tick_rate, 0, sizeof(out->tick_rate));
+     break;
+   }
+   case COMMAND_SET_TICK_RATE: {
+@@ -433,8 +343,8 @@ static void command_process(void) {
+     COMMAND_VERIFY(p->profile < NUM_PROFILES);
+     COMMAND_VERIFY(p->offset < NUM_KEYS);
+ 
+-    memcpy(out->gamepad_buttons,
+-           eeconfig->profiles[p->profile].gamepad_buttons + p->offset,
++    success = READ_FIELD(out->gamepad_buttons, gamepad_buttons,
++           p->offset * sizeof(out->gamepad_buttons[0]),
+            M_MIN(M_ARRAY_SIZE(out->gamepad_buttons),
+                  (uint32_t)(NUM_KEYS - p->offset)) *
+                sizeof(uint8_t));
+@@ -450,6 +360,8 @@ static void command_process(void) {
+ 
+     success = EECONFIG_WRITE_N(profiles[p->profile].gamepad_buttons[p->offset],
+                                p->gamepad_buttons, sizeof(uint8_t) * p->len);
++    if (success && p->profile == eeconfig->current_profile)
++      layout_gamepad_changed();
+     break;
+   }
+   case COMMAND_GET_GAMEPAD_OPTIONS: {
+@@ -457,7 +369,7 @@ static void command_process(void) {
+ 
+     COMMAND_VERIFY(p->profile < NUM_PROFILES);
+ 
+-    out->gamepad_options = eeconfig->profiles[p->profile].gamepad_options;
++    success = READ_FIELD(&out->gamepad_options, gamepad_options, 0, sizeof(out->gamepad_options));
+     break;
+   }
+   case COMMAND_SET_GAMEPAD_OPTIONS: {
+@@ -467,8 +379,198 @@ static void command_process(void) {
+ 
+     success = EECONFIG_WRITE(profiles[p->profile].gamepad_options,
                               &p->gamepad_options);
++    if (success && p->profile == eeconfig->current_profile)
++      layout_gamepad_changed();
      break;
    }
 +#ifdef HE36_LIBHMK
@@ -1016,7 +1589,20 @@ index f4d5e59..2539849 100644
    default: {
      // Unknown command
      success = false;
-@@ -488,7 +744,24 @@ void command_task(void) {
+@@ -478,6 +580,12 @@ static void command_process(void) {
+ 
+   // Echo the command ID back to the host if successful
+   out->command_id = success ? in->command_id : COMMAND_UNKNOWN;
++#ifdef HE36_SEVEN_PROFILES
++  if (!success) {
++    out_buf[1] = in->command_id;
++    out_buf[2] = he36_draft_full() ? 1u : 0u;
++  }
++#endif
+ }
+ 
+ void command_task(void) {
+@@ -488,7 +596,24 @@ void command_task(void) {
    }
  
    if (command_response_pending && tud_hid_n_ready(USB_ITF_RAW_HID) &&
@@ -1197,10 +1783,10 @@ index 8f26598..f399d09 100644
 +  }
  }
 diff --git a/src/eeconfig.c b/src/eeconfig.c
-index 3df61fa..65179ba 100644
+index 3df61fa..cb809d9 100644
 --- a/src/eeconfig.c
 +++ b/src/eeconfig.c
-@@ -14,6 +14,9 @@
+@@ -14,16 +14,41 @@
   */
  
  #include "eeconfig.h"
@@ -1210,7 +1796,31 @@ index 3df61fa..65179ba 100644
  
  #include "keycodes.h"
  #include "migration.h"
-@@ -23,7 +26,7 @@ const eeconfig_t *eeconfig;
+ 
++#ifdef HE36_SEVEN_PROFILES
++// The HE36 journal has already migrated and validated its global prefix.
++void eeconfig_init(void) {
++  if (eeconfig->magic_start != EECONFIG_MAGIC_START || eeconfig->version != EECONFIG_VERSION)
++    eeconfig_reset();
++}
++
++bool eeconfig_reset(void) {
++  const he36_global_t defaults = {
++      .magic_start = EECONFIG_MAGIC_START, .version = EECONFIG_VERSION,
++      .options = DEFAULT_OPTIONS, .calibration = DEFAULT_CALIBRATION,
++      .last_non_default_profile = 1,
++  };
++  he36_settings_changed();
++  he36_globals = defaults;
++  for (unsigned p = 0; p < NUM_PROFILES; ++p)
++    he36_reset_profile(p);
++  return true;
++}
++
++bool eeconfig_reset_profile(uint8_t profile) { return he36_reset_profile(profile); }
++#else
+ const eeconfig_t *eeconfig;
+ 
  // Default configuration values
  static eeconfig_options_t default_options = DEFAULT_OPTIONS;
  static eeconfig_calibration_t default_calibration = DEFAULT_CALIBRATION;
@@ -1219,7 +1829,7 @@ index 3df61fa..65179ba 100644
      DEFAULT_KEYMAPS;
  static const macro_node_t default_macro = {
      .keycode = KC_NO,
-@@ -61,6 +64,10 @@ void eeconfig_init(void) {
+@@ -61,6 +86,10 @@ void eeconfig_init(void) {
    eeconfig = (const eeconfig_t *)wl_cache;
    if (!eeconfig_is_latest_version() && !migration_try_migrate())
      eeconfig_reset();
@@ -1230,6 +1840,12 @@ index 3df61fa..65179ba 100644
  }
  
  // Helper macro for writing rvalue
+@@ -98,3 +127,5 @@ bool eeconfig_reset_profile(uint8_t profile) {
+ 
+   return eeconfig_write_default_profile(profile);
+ }
++
++#endif
 diff --git a/src/hid.c b/src/hid.c
 index fc6dd21..6394d3b 100644
 --- a/src/hid.c
@@ -2245,7 +2861,7 @@ index fc6dd21..6394d3b 100644
 +}
 +#endif
 diff --git a/src/layout.c b/src/layout.c
-index fc7c1e3..6eebab8 100644
+index fc7c1e3..a007ee9 100644
 --- a/src/layout.c
 +++ b/src/layout.c
 @@ -14,6 +14,9 @@
@@ -2309,7 +2925,7 @@ index fc7c1e3..6eebab8 100644
  // Whether the key is disabled by `SP_KEY_LOCK`
  static bitmap_t key_disabled[] = MAKE_BITMAP(NUM_KEYS);
  
-@@ -104,13 +112,37 @@ static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
+@@ -104,15 +112,57 @@ static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
  // we need to remember the keycodes we pressed to release them correctly.
  static uint8_t active_keycodes[NUM_KEYS];
  
@@ -2327,6 +2943,23 @@ index fc7c1e3..6eebab8 100644
 +}
 +#endif
 +static bool gamepad_was_enabled;
++static bool matrix_changed;
++static bitmap_t analog_buttons[] = MAKE_BITMAP(NUM_KEYS);
++
++void layout_matrix_changed(void) { matrix_changed = true; }
++
++void layout_gamepad_changed(void) {
++  const uint8_t *buttons = CURRENT_PROFILE.gamepad_buttons;
++  for (unsigned i = 0; i < NUM_KEYS; ++i)
++    bitmap_set(analog_buttons, i, buttons[i] >= GP_BUTTON_LS_UP && buttons[i] <= GP_BUTTON_RT);
++  matrix_changed = true;
++}
++
++void layout_distance_changed(unsigned key) {
++  if (bitmap_get(wait_for_rest, key) ||
++      (gamepad_was_enabled && bitmap_get(analog_buttons, key)))
++    matrix_changed = true;
++}
 +static uint8_t requested_profile = UINT8_MAX;
 +
 +static void layout_request_profile(uint8_t profile) {
@@ -2347,11 +2980,15 @@ index fc7c1e3..6eebab8 100644
 +}
  
  void layout_load_advanced_keys(void) {
++  layout_gamepad_changed();
    advanced_key_init();
-@@ -134,34 +166,72 @@ void layout_task(void) {
+ 
+   memset(advanced_key_indices, 0, sizeof(advanced_key_indices));
+@@ -134,34 +184,82 @@ void layout_task(void) {
    static advanced_key_event_t ak_event = {0};
    static uint32_t last_ak_tick = 0;
  
+-  const uint8_t current_layer = layout_get_current_layer();
 +#ifdef HE36_PER_KEY_CALIBRATION
 +  static bool calibrating;
 +  const bool guided = he36_cal_guided();
@@ -2375,7 +3012,9 @@ index fc7c1e3..6eebab8 100644
 +    return;
 +  }
 +
-   const uint8_t current_layer = layout_get_current_layer();
++  static bool previous_gamepad_layer;
+   bool has_non_tap_hold_press = false;
++  const uint8_t current_layer = layout_get_current_layer();
 +  const bool gamepad_enabled = eeconfig->options.xinput_enabled;
 +  const bool gamepad_layer = gamepad_enabled && current_layer == 0;
 +  /* Requested profile changes apply after this pass. */
@@ -2383,10 +3022,18 @@ index fc7c1e3..6eebab8 100644
 +  if (gamepad_enabled != gamepad_was_enabled) {
 +    xinput_clear_input();
 +    gamepad_was_enabled = gamepad_enabled;
++    layout_gamepad_changed();
 +  }
++  /* Preserve key order, duplicate button owners and press-time bindings by
++   * rebuilding the full report when any relevant input changes. Layer
++   * actions in this pass affect the gamepad on the next pass as before. */
++  if (!matrix_changed && gamepad_layer == previous_gamepad_layer &&
++      requested_profile == UINT8_MAX)
++    goto service;
++  previous_gamepad_layer = gamepad_layer;
++  matrix_changed = false;
 +  if (gamepad_enabled)
 +    xinput_begin_scan();
-   bool has_non_tap_hold_press = false;
  
    for (uint32_t i = 0; i < NUM_KEYS; i++) {
      const key_state_t *k = &key_matrix[i];
@@ -2440,15 +3087,17 @@ index fc7c1e3..6eebab8 100644
  
      if (k->is_pressed & !last_key_press) {
        // Key press event
-@@ -169,6 +239,7 @@ void layout_task(void) {
+@@ -169,7 +267,9 @@ void layout_task(void) {
        const uint8_t ak_index = advanced_key_indices[current_layer][i];
  
        if (ak_index) {
 +        active_keycodes[i] = keycode;
          active_advanced_keys[i] = ak_index;
++        matrix_changed = true; /* Continue delivering held advanced events. */
          ak_event = (advanced_key_event_t){
              .type = AK_EVENT_TYPE_PRESS,
-@@ -182,13 +253,17 @@ void layout_task(void) {
+             .key = i,
+@@ -182,13 +282,17 @@ void layout_task(void) {
               AK_TYPE_TAP_HOLD);
        } else {
          active_keycodes[i] = keycode;
@@ -2467,7 +3116,7 @@ index fc7c1e3..6eebab8 100644
  
        if (ak_index) {
          active_advanced_keys[i] = 0;
-@@ -200,7 +275,9 @@ void layout_task(void) {
+@@ -200,7 +304,9 @@ void layout_task(void) {
          };
          advanced_key_process(&ak_event);
        } else {
@@ -2478,7 +3127,15 @@ index fc7c1e3..6eebab8 100644
          layout_unregister(i, keycode);
        }
      } else if (k->is_pressed) {
-@@ -218,12 +295,12 @@ void layout_task(void) {
+@@ -209,6 +315,7 @@ void layout_task(void) {
+       const uint8_t ak_index = active_advanced_keys[i];
+ 
+       if (ak_index) {
++        matrix_changed = true;
+         ak_event = (advanced_key_event_t){
+             .type = AK_EVENT_TYPE_HOLD,
+             .key = i,
+@@ -218,12 +325,14 @@ void layout_task(void) {
          advanced_key_process(&ak_event);
        }
      }
@@ -2490,12 +3147,14 @@ index fc7c1e3..6eebab8 100644
    }
  
 -  if (has_non_tap_hold_press || timer_elapsed(last_ak_tick) > 0) {
++service:
++  /* Timers, queued releases and USB retries must run even on an idle pass. */
 +  if (requested_profile == UINT8_MAX &&
 +      (has_non_tap_hold_press || timer_elapsed(last_ak_tick) > 0)) {
      // We only need to tick the advanced keys every 1ms, or when there is a
      // non-Tap-Hold key press event since these are the only cases that
      // the advanced keys might perform an action.
-@@ -231,13 +308,24 @@ void layout_task(void) {
+@@ -231,13 +340,24 @@ void layout_task(void) {
      last_ak_tick = timer_read();
    }
  
@@ -2525,7 +3184,7 @@ index fc7c1e3..6eebab8 100644
  }
  
  /**
-@@ -250,11 +338,14 @@ void layout_task(void) {
+@@ -250,11 +370,14 @@ void layout_task(void) {
   *
   * @return true if successful, false otherwise
   */
@@ -2542,7 +3201,7 @@ index fc7c1e3..6eebab8 100644
    bool status = EECONFIG_WRITE(current_profile, &profile);
    if (status && profile != 0)
      status = EECONFIG_WRITE(last_non_default_profile, &profile);
-@@ -263,22 +354,90 @@ static bool layout_set_profile(uint8_t profile) {
+@@ -263,22 +386,91 @@ static bool layout_set_profile(uint8_t profile) {
    return status;
  }
  
@@ -2563,6 +3222,7 @@ index fc7c1e3..6eebab8 100644
 +}
 +
 +void layout_release_inputs(void) {
++  matrix_changed = true;
 +  advanced_key_clear();
 +  for (unsigned key = 0; key < NUM_KEYS; ++key) {
 +    layout_unregister_owned(key, owner_keycodes[key]);
@@ -2636,7 +3296,7 @@ index fc7c1e3..6eebab8 100644
      break;
  
    case SP_KEY_LOCK:
-@@ -289,14 +448,19 @@ void layout_register(uint8_t key, uint8_t keycode) {
+@@ -289,14 +481,19 @@ void layout_register(uint8_t key, uint8_t keycode) {
      layout_layer_lock();
      break;
  
@@ -2661,7 +3321,7 @@ index fc7c1e3..6eebab8 100644
  
    case SP_BOOT:
      board_enter_bootloader();
-@@ -307,21 +471,17 @@ void layout_register(uint8_t key, uint8_t keycode) {
+@@ -307,21 +504,17 @@ void layout_register(uint8_t key, uint8_t keycode) {
    }
  }
  
@@ -2770,7 +3430,7 @@ index 16c07ba..5a4c1e4 100644
  
    return 0;
 diff --git a/src/matrix.c b/src/matrix.c
-index 6d4d823..37ce75b 100644
+index 6d4d823..8230116 100644
 --- a/src/matrix.c
 +++ b/src/matrix.c
 @@ -14,11 +14,34 @@
@@ -2785,9 +3445,9 @@ index 6d4d823..37ce75b 100644
  #include "eeconfig.h"
  #include "hardware/hardware.h"
  #include "lib/bitmap.h"
++#include "layout.h"
 +#ifdef HE36_USB_REMOTE_WAKEUP
 +#include "he36_usb_session.h"
-+#include "layout.h"
 +#endif
 +#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
 +#include "he36_led_config.h"
@@ -2845,10 +3505,11 @@ index 6d4d823..37ce75b 100644
  
  // Bitmap for tracking which keys have Rapid Trigger disabled
  static bitmap_t rapid_trigger_disabled[] = MAKE_BITMAP(NUM_KEYS);
-@@ -51,8 +91,34 @@ static bitmap_t rapid_trigger_disabled[] = MAKE_BITMAP(NUM_KEYS);
+@@ -51,8 +91,35 @@ static bitmap_t rapid_trigger_disabled[] = MAKE_BITMAP(NUM_KEYS);
  void matrix_init(void) { matrix_recalibrate(false); }
  
  void matrix_recalibrate(bool reset_bottom_out_threshold) {
++  layout_matrix_changed();
 +#ifdef HE36_PER_KEY_CALIBRATION
 +  if (reset_bottom_out_threshold) {
 +    (void)he36_cal_start(NUM_KEYS);
@@ -2880,7 +3541,7 @@ index 6d4d823..37ce75b 100644
      EECONFIG_WRITE(bottom_out_threshold, bottom_out_threshold);
    }
  
-@@ -92,17 +158,56 @@ void matrix_recalibrate(bool reset_bottom_out_threshold) {
+@@ -92,17 +159,54 @@ void matrix_recalibrate(bool reset_bottom_out_threshold) {
            matrix_bottom_out_value(i, key_matrix[i].adc_rest_value);
      }
    }
@@ -2899,12 +3560,8 @@ index 6d4d823..37ce75b 100644
 +#endif
 +  for (unsigned i = first; i < end; i++) {
 +    const actuation_t *actuation = &profile->actuation_map[i];
-+#if defined(HE36_USB_REMOTE_WAKEUP) || (defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4)
 +    const bool was_pressed = key_matrix[i].is_pressed;
-+#endif
-+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
 +    const uint8_t previous_distance = key_matrix[i].distance;
-+#endif
 +#ifdef HE36_PER_KEY_CALIBRATION
 +    const uint16_t logical = matrix_analog_read(i);
 +    const uint16_t new_adc_filtered = logical <= 1u || logical >= ADC_MAX_VALUE - 1u
@@ -2920,6 +3577,8 @@ index 6d4d823..37ce75b 100644
 +      key_matrix[i].key_dir = KEY_DIR_INACTIVE;
 +      key_matrix[i].is_pressed = false;
 +      key_matrix[i].extremum = 0;
++      if (was_pressed || previous_distance != sample.distance)
++        layout_matrix_changed();
 +#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
 +      note_lighting_edge(i, was_pressed, previous_distance);
 +#endif
@@ -2941,7 +3600,7 @@ index 6d4d823..37ce75b 100644
          key_matrix[i].adc_bottom_out_value + MATRIX_CALIBRATION_EPSILON)
        // Only update the bottom-out value if the new value is larger and the
        // difference is at least the calibration epsilon.
-@@ -111,6 +216,7 @@ void matrix_scan(void) {
+@@ -111,6 +215,7 @@ void matrix_scan(void) {
      key_matrix[i].distance =
          adc_to_distance(new_adc_filtered, key_matrix[i].adc_rest_value,
                          key_matrix[i].adc_bottom_out_value);
@@ -2949,13 +3608,17 @@ index 6d4d823..37ce75b 100644
  
      if (bitmap_get(rapid_trigger_disabled, i) | (actuation->rt_down == 0)) {
        key_matrix[i].key_dir = KEY_DIR_INACTIVE;
-@@ -169,9 +275,36 @@ void matrix_scan(void) {
+@@ -169,9 +274,40 @@ void matrix_scan(void) {
          break;
        }
      }
 +#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
 +    note_lighting_edge(i, was_pressed, previous_distance);
 +#endif
++    if (key_matrix[i].is_pressed != was_pressed)
++      layout_matrix_changed();
++    else if (key_matrix[i].distance != previous_distance)
++      layout_distance_changed(i);
 +#ifdef HE36_USB_PERF_DIAGNOSTICS
 +    if (key_matrix[i].is_pressed != was_pressed && logical > 1u && logical < ADC_MAX_VALUE - 1u)
 +      he36_usb_perf_physical_edge(i, key_matrix[i].is_pressed);
@@ -2987,10 +3650,16 @@ index 6d4d823..37ce75b 100644
    bitmap_set(rapid_trigger_disabled, key, disable);
  }
 diff --git a/src/migration.c b/src/migration.c
-index 80ed65b..5ebf5c0 100644
+index 80ed65b..978e184 100644
 --- a/src/migration.c
 +++ b/src/migration.c
-@@ -21,7 +21,7 @@
+@@ -18,10 +18,13 @@
+ #include "eeconfig.h"
+ #include "wear_leveling.h"
+ 
++// Seven-profile builds stream validated 4/5/7-profile records in settings.c.
++// Never compile the legacy double-library stack scratch for those builds.
++#ifndef HE36_SEVEN_PROFILES
  #define MIGRATION_V1_0_GLOBAL_CONFIG_SIZE 12
  #define MIGRATION_V1_0_ADVANCED_KEY_SIZE 12
  #define MIGRATION_V1_0_PROFILE_CONFIG_SIZE                                     \
@@ -2999,7 +3668,7 @@ index 80ed65b..5ebf5c0 100644
     NUM_ADVANCED_KEYS * MIGRATION_V1_0_ADVANCED_KEY_SIZE + 1)
  
  static bool v1_1_global_config_func(uint8_t *dst, const uint8_t *src);
-@@ -30,7 +30,7 @@ static bool v1_1_profile_config_func(uint8_t profile, uint8_t *dst,
+@@ -30,7 +33,7 @@ static bool v1_1_profile_config_func(uint8_t profile, uint8_t *dst,
  
  #define MIGRATION_V1_1_GLOBAL_CONFIG_SIZE 14
  #define MIGRATION_V1_1_PROFILE_CONFIG_SIZE                                     \
@@ -3008,7 +3677,7 @@ index 80ed65b..5ebf5c0 100644
     NUM_ADVANCED_KEYS * MIGRATION_V1_0_ADVANCED_KEY_SIZE + NUM_KEYS + 9 + 1)
  
  static bool v1_2_global_config_func(uint8_t *dst, const uint8_t *src);
-@@ -64,7 +64,7 @@ static bool v1_5_profile_config_func(uint8_t profile, uint8_t *dst,
+@@ -64,7 +67,7 @@ static bool v1_5_profile_config_func(uint8_t profile, uint8_t *dst,
  #define MIGRATION_V1_5_MACRO_NODE_SIZE 4
  #define MIGRATION_V1_5_MACRO_NODE_NONE UINT8_MAX
  #define MIGRATION_V1_5_PROFILE_CONFIG_SIZE                                     \
@@ -3017,7 +3686,7 @@ index 80ed65b..5ebf5c0 100644
     NUM_ADVANCED_KEYS * MIGRATION_V1_5_ADVANCED_KEY_SIZE +                      \
     NUM_MACRO_NODES * MIGRATION_V1_5_MACRO_NODE_SIZE + NUM_KEYS + 9 + 1)
  
-@@ -228,9 +228,9 @@ bool v1_1_profile_config_func(uint8_t profile, uint8_t *dst,
+@@ -228,9 +231,9 @@ bool v1_1_profile_config_func(uint8_t profile, uint8_t *dst,
    // Save the `keymap` offset
    uint8_t *keymap = dst;
    // Copy `keymap` to `actuation_map`
@@ -3029,7 +3698,7 @@ index 80ed65b..5ebf5c0 100644
      if (0x70 <= keymap[i] && keymap[i] <= 0x71)
        // `KC_LNG1` and `KC_LNG2`
        keymap[i] += 0x06;
-@@ -369,7 +369,7 @@ bool v1_5_profile_config_func(uint8_t profile, uint8_t *dst,
+@@ -369,7 +372,7 @@ bool v1_5_profile_config_func(uint8_t profile, uint8_t *dst,
    (void)profile;
  
    // Copy `keymap` to `actuation_map`.
@@ -3038,6 +3707,14 @@ index 80ed65b..5ebf5c0 100644
  
    // Expand each advanced key record from 12 bytes to the current size and
    // clear the newly-added Dynamic Keystroke slots.
+@@ -390,4 +393,5 @@ bool v1_5_profile_config_func(uint8_t profile, uint8_t *dst,
+   migration_memcpy(&dst, &src, NUM_KEYS + 9 + 1);
+ 
+   return true;
+-}
+\ No newline at end of file
++}
++#endif
 diff --git a/src/usb_descriptors.c b/src/usb_descriptors.c
 index d957daf..09f41ee 100644
 --- a/src/usb_descriptors.c
@@ -3109,7 +3786,7 @@ index d957daf..09f41ee 100644
  
    return desc_other_speed_config;
 diff --git a/src/xinput.c b/src/xinput.c
-index f4420e6..f509ede 100644
+index f4420e6..e33ae07 100644
 --- a/src/xinput.c
 +++ b/src/xinput.c
 @@ -22,6 +22,9 @@
@@ -3162,7 +3839,7 @@ index f4420e6..f509ede 100644
    *is_key_end_deadzone = (value > curve[3][0]);
    if (*is_key_end_deadzone)
      // Key end deadzone
-@@ -105,150 +126,190 @@ static uint8_t endpoint_out;
+@@ -105,150 +126,210 @@ static uint8_t endpoint_out;
  // We track key press states independently of the layout module in case
  // layout processing is disabled for some keys.
  static bitmap_t key_press_states[] = MAKE_BITMAP(NUM_KEYS);
@@ -3187,18 +3864,21 @@ index f4420e6..f509ede 100644
 +/* The USBHS DCD retains the submitted buffer until DMA completes. */
 +CFG_TUSB_MEM_ALIGN static xinput_report_t transfer_report;
 +static bool report_sent;
- 
--void xinput_process(uint8_t key) {
--  const key_state_t *k = &key_matrix[key];
--  const uint8_t keycode = CURRENT_PROFILE.gamepad_buttons[key];
++static bool report_changed;
++#ifdef HE36_RGB_EFFECTS
++static bool last_suppressed;
++#endif
++
 +void xinput_begin_scan(void) {
++  report_changed = true;
 +  scan_buttons = CURRENT_PROFILE.gamepad_buttons;
 +  report.buttons = 0;
 +  memset(analog_states, 0, sizeof(analog_states));
 +}
  
--  if (keycode == GP_BUTTON_NONE)
--    return;
+-void xinput_process(uint8_t key) {
+-  const key_state_t *k = &key_matrix[key];
+-  const uint8_t keycode = CURRENT_PROFILE.gamepad_buttons[key];
 +void xinput_clear_input(void) {
 +  memset(active_buttons, 0, sizeof(active_buttons));
 +  for (unsigned key = 0; key < NUM_KEYS; ++key)
@@ -3207,21 +3887,13 @@ index f4420e6..f509ede 100644
 +  analog_cache_valid = false;
 +  xinput_begin_scan();
 +}
- 
--  switch (keycode) {
--  case GP_BUTTON_A ... GP_BUTTON_RB: {
--    const bool last_key_press = bitmap_get(key_press_states, key);
++
 +void xinput_init(void) {
 +  analog_cache_valid = false;
 +  report_sent = false;
 +}
  
--    if (k->is_pressed & !last_key_press)
--      // Key press event
--      report.buttons |= keycode_to_bm[keycode];
--    else if (!k->is_pressed & last_key_press)
--      // Key release event
--      report.buttons &= ~keycode_to_bm[keycode];
+-  if (keycode == GP_BUTTON_NONE)
 +void xinput_process(uint8_t key, bool gamepad_layer) {
 +  const key_state_t *k = &key_matrix[key];
 +  const uint8_t mapped = scan_buttons[key];
@@ -3230,7 +3902,28 @@ index f4420e6..f509ede 100644
 +  if (pressed != was_pressed)
 +    bitmap_set(key_press_states, key, pressed);
 +  if (mapped == GP_BUTTON_NONE && active_buttons[key] == GP_BUTTON_NONE)
-+    return;
+     return;
+ 
+-  switch (keycode) {
+-  case GP_BUTTON_A ... GP_BUTTON_RB: {
+-    const bool last_key_press = bitmap_get(key_press_states, key);
++  if (!pressed) {
++    if (active_buttons[key] != GP_BUTTON_NONE)
++      active_buttons[key] = GP_BUTTON_NONE;
++  } else if (gamepad_layer && !was_pressed &&
++             mapped >= GP_BUTTON_A && mapped <= GP_BUTTON_RB) {
++    /* A digital owner keeps its press-time button across layer changes. */
++    active_buttons[key] = mapped;
++  }
+ 
+-    if (k->is_pressed & !last_key_press)
+-      // Key press event
+-      report.buttons |= keycode_to_bm[keycode];
+-    else if (!k->is_pressed & last_key_press)
+-      // Key release event
+-      report.buttons &= ~keycode_to_bm[keycode];
++  /* Recompute the logical buttons as an OR over all physical owners. */
++  report.buttons |= keycode_to_bm[active_buttons[key]];
  
 -    // Finally, update the key state
 -    bitmap_set(key_press_states, key, k->is_pressed);
@@ -3240,88 +3933,14 @@ index f4420e6..f509ede 100644
 -    // Update the maximum analog value for the analog button
 -    ANALOG_STATE(keycode) = M_MAX(ANALOG_STATE(keycode), k->distance);
 -    break;
--  }
--  default: {
--    break;
--  }
-+  if (!pressed) {
-+    if (active_buttons[key] != GP_BUTTON_NONE)
-+      active_buttons[key] = GP_BUTTON_NONE;
-+  } else if (gamepad_layer && !was_pressed &&
-+             mapped >= GP_BUTTON_A && mapped <= GP_BUTTON_RB) {
-+    /* A digital owner keeps its press-time button across layer changes. */
-+    active_buttons[key] = mapped;
-   }
-+
-+  /* Recompute the logical buttons as an OR over all physical owners. */
-+  report.buttons |= keycode_to_bm[active_buttons[key]];
-+
 +  if (gamepad_layer && mapped >= GP_BUTTON_LS_UP && mapped <= GP_BUTTON_RT)
 +    ANALOG_STATE(mapped) = M_MAX(ANALOG_STATE(mapped), k->distance);
- }
- 
--void xinput_task(void) {
--  static xinput_report_t last_report = {.report_size = sizeof(xinput_report_t)};
--
--  bool is_key_end_deadzone = false;
--  // Update trigger states in the report
--  report.lz =
--      apply_analog_curve(ANALOG_STATE(GP_BUTTON_LT), &is_key_end_deadzone);
--  report.rz =
--      apply_analog_curve(ANALOG_STATE(GP_BUTTON_RT), &is_key_end_deadzone);
--
--  // lx, ly, rx, ry
--  uint16_t joystick_states[4] = {0};
--
--  // Combine joystick axes based on the configuration
--  for (uint32_t i = 0; i < 4; i++) {
--    const uint8_t neg_axis = joystick_axes[i][0];
--    const uint8_t pos_axis = joystick_axes[i][1];
--
--    if (CURRENT_PROFILE.gamepad_options.snappy_joystick)
--      // For snappy joystick, we use the maximum value of opposite axes.
--      joystick_states[i] =
--          M_MAX(ANALOG_STATE(neg_axis), ANALOG_STATE(pos_axis));
--    else
--      // Otherwise, we combine the opposite axes.
--      joystick_states[i] =
--          abs((int16_t)ANALOG_STATE(pos_axis) - ANALOG_STATE(neg_axis));
--  }
++}
++
 +static unsigned axis_magnitude(uint8_t neg, uint8_t pos, bool snappy) {
 +  return snappy ? M_MAX(neg, pos) : (unsigned)abs((int)pos - neg);
 +}
- 
--  // Apply the analog curve to joystick states
--  for (uint32_t i = 0; i < 2; i++) {
--    uint16_t *state = &joystick_states[i * 2];
--
--    uint32_t x = state[0], y = state[1];
--    const uint32_t magnitude = usqrt32(x * x + y * y);
--    if (magnitude == 0)
--      // If magnitude is zero, skip analog curve processing
--      continue;
--
--    // Calculate the maximum magnitude for the joystick vector
--    const uint32_t max_x = x > y ? 255 : x * 255 / y;
--    const uint32_t max_y = y > x ? 255 : y * 255 / x;
--    const uint32_t max_magnitude = usqrt32(max_x * max_x + max_y * max_y);
--    // Apply the analog curve to the joystick magnitude. The magnitude is
--    // scaled to [0, 255] range.
--    const uint32_t new_magnitude = apply_analog_curve(
--        magnitude * 255 / max_magnitude, &is_key_end_deadzone);
--
--    if (is_key_end_deadzone) {
--      // If the joystick is in the key end deadzone, we snap the axes to
--      // maximum analog value.
--      x = x == 0 ? 0 : 255;
--      y = y == 0 ? 0 : 255;
--    } else {
--      // Otherwise, scale the joystick states to the new magnitude
--      // We scale the maximum vector instead of the joystick vector to
--      // prevent the analog values from exceeding the maximum range due to
--      // approximation errors.
--      x = max_x * new_magnitude / 255;
--      y = max_y * new_magnitude / 255;
++
 +static void prepare_stick(unsigned stick, const gamepad_options_t *options) {
 +  const unsigned i = stick * 2;
 +  const uint8_t nx = ANALOG_STATE(joystick_axes[i][0]);
@@ -3372,21 +3991,14 @@ index f4420e6..f509ede 100644
 +      const uint32_t circular_x = square_to_circular(x, y);
 +      y = square_to_circular(y, x);
 +      x = circular_x;
-     }
-+  }
++    }
+   }
+-  default: {
+-    break;
 +  report.joysticks[i] = px > nx ? (int16_t)(x << 7) : -(int16_t)(x << 7);
 +  report.joysticks[i + 1] = py > ny ? (int16_t)(y << 7) : -(int16_t)(y << 7);
 +}
- 
--    if (!CURRENT_PROFILE.gamepad_options.square_joystick) {
--      // Convert square joystick coordinates to circular coordinates
--      state[0] = square_to_circular(x, y);
--      state[1] = square_to_circular(y, x);
--    } else {
--      // Otherwise, use the original values
--      state[0] = x;
--      state[1] = y;
--    }
++
 +static void prepare_analog(void) {
 +  const gamepad_options_t *options = &CURRENT_PROFILE.gamepad_options;
 +  const bool base_changed = !analog_cache_valid || cached_profile != eeconfig->current_profile ||
@@ -3404,7 +4016,7 @@ index f4420e6..f509ede 100644
 +    const unsigned base = stick * 4;
 +    if (sticks_changed || memcmp(analog_states + base, cached_analog + base, 4) != 0)
 +      prepare_stick(stick, options);
-+  }
+   }
 +  if (base_changed) {
 +    memcpy(cached_curve, options->analog_curve, sizeof(cached_curve));
 +    cached_profile = eeconfig->current_profile;
@@ -3413,7 +4025,96 @@ index f4420e6..f509ede 100644
 +  cached_square = options->square_joystick;
 +  cached_snappy = options->snappy_joystick;
 +  analog_cache_valid = true;
-+}
+ }
+ 
+ void xinput_task(void) {
+-  static xinput_report_t last_report = {.report_size = sizeof(xinput_report_t)};
+-
+-  bool is_key_end_deadzone = false;
+-  // Update trigger states in the report
+-  report.lz =
+-      apply_analog_curve(ANALOG_STATE(GP_BUTTON_LT), &is_key_end_deadzone);
+-  report.rz =
+-      apply_analog_curve(ANALOG_STATE(GP_BUTTON_RT), &is_key_end_deadzone);
+-
+-  // lx, ly, rx, ry
+-  uint16_t joystick_states[4] = {0};
+-
+-  // Combine joystick axes based on the configuration
+-  for (uint32_t i = 0; i < 4; i++) {
+-    const uint8_t neg_axis = joystick_axes[i][0];
+-    const uint8_t pos_axis = joystick_axes[i][1];
+-
+-    if (CURRENT_PROFILE.gamepad_options.snappy_joystick)
+-      // For snappy joystick, we use the maximum value of opposite axes.
+-      joystick_states[i] =
+-          M_MAX(ANALOG_STATE(neg_axis), ANALOG_STATE(pos_axis));
+-    else
+-      // Otherwise, we combine the opposite axes.
+-      joystick_states[i] =
+-          abs((int16_t)ANALOG_STATE(pos_axis) - ANALOG_STATE(neg_axis));
++  if (!endpoint_in)
++    return;
++  if (!tud_ready()) {
++    analog_cache_valid = false;
++    report_sent = false;
++    return;
+   }
++  if (usbd_edpt_busy(0, endpoint_in))
++    return;
+ 
+-  // Apply the analog curve to joystick states
+-  for (uint32_t i = 0; i < 2; i++) {
+-    uint16_t *state = &joystick_states[i * 2];
+-
+-    uint32_t x = state[0], y = state[1];
+-    const uint32_t magnitude = usqrt32(x * x + y * y);
+-    if (magnitude == 0)
+-      // If magnitude is zero, skip analog curve processing
+-      continue;
+-
+-    // Calculate the maximum magnitude for the joystick vector
+-    const uint32_t max_x = x > y ? 255 : x * 255 / y;
+-    const uint32_t max_y = y > x ? 255 : y * 255 / x;
+-    const uint32_t max_magnitude = usqrt32(max_x * max_x + max_y * max_y);
+-    // Apply the analog curve to the joystick magnitude. The magnitude is
+-    // scaled to [0, 255] range.
+-    const uint32_t new_magnitude = apply_analog_curve(
+-        magnitude * 255 / max_magnitude, &is_key_end_deadzone);
+-
+-    if (is_key_end_deadzone) {
+-      // If the joystick is in the key end deadzone, we snap the axes to
+-      // maximum analog value.
+-      x = x == 0 ? 0 : 255;
+-      y = y == 0 ? 0 : 255;
+-    } else {
+-      // Otherwise, scale the joystick states to the new magnitude
+-      // We scale the maximum vector instead of the joystick vector to
+-      // prevent the analog values from exceeding the maximum range due to
+-      // approximation errors.
+-      x = max_x * new_magnitude / 255;
+-      y = max_y * new_magnitude / 255;
+-    }
+-
+-    if (!CURRENT_PROFILE.gamepad_options.square_joystick) {
+-      // Convert square joystick coordinates to circular coordinates
+-      state[0] = square_to_circular(x, y);
+-      state[1] = square_to_circular(y, x);
+-    } else {
+-      // Otherwise, use the original values
+-      state[0] = x;
+-      state[1] = y;
+-    }
++  /* Keep checking connection, busy and completion state on every pass.
++   * A failed submit must leave the report pending for a later retry. */
++#ifdef HE36_RGB_EFFECTS
++  if (last_suppressed != he36_input_suppressed) {
++    last_suppressed = he36_input_suppressed;
++    report_changed = true;
+   }
++#endif
++  if (report_sent && !report_changed)
++    return;
  
 -  // Update joystick states in the report
 -  for (uint32_t i = 0; i < 4; i++) {
@@ -3429,22 +4130,6 @@ index f4420e6..f509ede 100644
 -    else
 -      // Negative axis
 -      report.joysticks[i] = -joystick_state;
-+void xinput_task(void) {
-+  if (!endpoint_in)
-+    return;
-+  if (!tud_ready()) {
-+    analog_cache_valid = false;
-+    report_sent = false;
-+    return;
-   }
-+  if (usbd_edpt_busy(0, endpoint_in))
-+    return;
- 
--  if (tud_ready() && endpoint_in != 0 && !usbd_edpt_busy(0, endpoint_in) &&
--      // Only send report if it has changed
--      memcmp(&report, &last_report, sizeof(xinput_report_t)) != 0) {
--    usbd_edpt_claim(0, endpoint_in);
--    usbd_edpt_xfer(0, endpoint_in, (uint8_t *)&report, sizeof(xinput_report_t));
 +  xinput_report_t *out = &report;
 +#ifdef HE36_RGB_EFFECTS
 +  static xinput_report_t neutral = {.report_size = sizeof(xinput_report_t)};
@@ -3455,12 +4140,22 @@ index f4420e6..f509ede 100644
 +#endif
 +    prepare_analog();
 +
-+  if ((!report_sent || memcmp(out, &last_report, sizeof(*out)) != 0) &&
-+      usbd_edpt_claim(0, endpoint_in)) {
++  if (report_sent && memcmp(out, &last_report, sizeof(*out)) == 0) {
++    report_changed = false;
++    return;
+   }
+-
+-  if (tud_ready() && endpoint_in != 0 && !usbd_edpt_busy(0, endpoint_in) &&
+-      // Only send report if it has changed
+-      memcmp(&report, &last_report, sizeof(xinput_report_t)) != 0) {
+-    usbd_edpt_claim(0, endpoint_in);
+-    usbd_edpt_xfer(0, endpoint_in, (uint8_t *)&report, sizeof(xinput_report_t));
++  if (usbd_edpt_claim(0, endpoint_in)) {
 +    transfer_report = *out;
 +    if (usbd_edpt_xfer(0, endpoint_in, (uint8_t *)&transfer_report, sizeof(transfer_report))) {
 +      last_report = transfer_report;
 +      report_sent = true;
++      report_changed = false;
 +    }
      usbd_edpt_release(0, endpoint_in);
 -    // Update the last report to the current one
@@ -3472,7 +4167,7 @@ index f4420e6..f509ede 100644
  }
  
  //---------------------------------------------------------------------+
-@@ -257,7 +318,13 @@ void xinput_task(void) {
+@@ -257,7 +338,13 @@ void xinput_task(void) {
  
  static void xinput_driver_init(void) {}
  
@@ -3487,7 +4182,7 @@ index f4420e6..f509ede 100644
  
  static uint16_t xinput_driver_open(uint8_t rhport,
                                     const tusb_desc_interface_t *desc_intf,
-@@ -270,6 +337,8 @@ static uint16_t xinput_driver_open(uint8_t rhport,
+@@ -270,6 +357,8 @@ static uint16_t xinput_driver_open(uint8_t rhport,
                                    &endpoint_out, &endpoint_in),
                0);
  
@@ -3496,7 +4191,7 @@ index f4420e6..f509ede 100644
      return XINPUT_DESC_LEN;
    }
  
-@@ -285,6 +354,9 @@ xinput_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
+@@ -285,6 +374,9 @@ xinput_driver_control_xfer_cb(uint8_t rhport, uint8_t stage,
  static bool xinput_driver_xfer_cb(uint8_t rhport, uint8_t ep_addr,
                                    xfer_result_t result,
                                    uint32_t xferred_bytes) {

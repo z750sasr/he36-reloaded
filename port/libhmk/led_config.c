@@ -106,34 +106,65 @@ _Static_assert(sizeof(he36_rgb_settings_t) == 7u, "saved effect layout changed")
 _Static_assert(offsetof(__typeof__(s_palette), fx) == HE36_LED_NAMED_PALETTE_SIZE,
                "previous named palette prefix changed");
 
-void he36_led_config_migrate_palette(void)
+/* The journal has already zero-filled any missing suffix. Expand the
+ * structure-of-arrays in reverse order so unread source bytes survive each
+ * move. No full palette need ever live on the stack. */
+static void expand_palette(unsigned old_count)
 {
-    struct {
-        PALETTE_FIELDS(HE36_LED_LEGACY_PROFILES)
-        he36_rgb_settings_t effects[HE36_LED_LEGACY_PROFILES][2];
-        he36_led_rgb_t fn_bar[HE36_LED_LEGACY_PROFILES][HE36_FN_LAYERS][HE36_LED_BAR_COUNT];
-        uint8_t fn_bar_mask[HE36_LED_LEGACY_PROFILES][HE36_FN_LAYERS];
-    } old;
-    _Static_assert(sizeof(old) == HE36_LED_RGB_PALETTE_SIZE, "legacy RGB layout changed");
-    memcpy(&old, &s_palette, sizeof(old));
-    memset(&s_palette, 0, sizeof(s_palette));
-#define RESTORE(field) memcpy(s_palette.field, old.field, sizeof(old.field))
-    RESTORE(keys);
-    RESTORE(bar);
-    RESTORE(fn_keys);
-    RESTORE(fn_mask);
-    RESTORE(mouse_speed);
-    RESTORE(effects);
-    RESTORE(fn_bar);
-    RESTORE(fn_bar_mask);
-#undef RESTORE
-    for (unsigned key = 0; key < HE36_LED_KEY_COUNT; ++key) {
-        s_palette.keys[HE36_LED_LEGACY_PROFILES][key] = (he36_led_rgb_t){24u, 24u, 24u};
+    uint8_t *const base = (uint8_t *)&s_palette;
+    const unsigned count = HE36_LED_CONFIG_PROFILES;
+    const unsigned tail = HE36_LED_PRE_TUNING_PALETTE_SIZE;
+    if (old_count == HE36_LED_FIVE_PROFILES) {
+        /* Includes the brightness byte, ADC, lighting policy and Caps color
+         * when present. Both odd profile counts have one alignment byte. */
+        memmove(base + tail, base + HE36_LED_FIVE_PRE_TUNING_SIZE,
+                sizeof(s_palette) - tail);
+    } else {
+        memset(base + tail, 0, sizeof(s_palette) - tail);
     }
-    for (unsigned led = 0; led < HE36_LED_BAR_COUNT; ++led) {
-        s_palette.bar[HE36_LED_LEGACY_PROFILES][led] = (he36_led_rgb_t){HE36_LED_CHANNEL_CAP, 0u, 0u};
+
+#define EXPAND(field) do { \
+        const unsigned start = offsetof(__typeof__(s_palette), field); \
+        const unsigned bytes = old_count * sizeof(s_palette.field[0]); \
+        memmove(base + start, base + start / count * old_count, bytes); \
+        memset(base + start + bytes, 0, sizeof(s_palette.field) - bytes); \
+    } while (0)
+    if (old_count == HE36_LED_FIVE_PROFILES) {
+        EXPAND(fx);
+        EXPAND(names);
+    } else {
+        memset(s_palette.fx, 0, sizeof(s_palette.fx));
+        memset(s_palette.names, 0, sizeof(s_palette.names));
+    }
+    EXPAND(fn_bar_mask);
+    EXPAND(fn_bar);
+    EXPAND(effects);
+    EXPAND(mouse_speed);
+    EXPAND(fn_mask);
+    EXPAND(fn_keys);
+    EXPAND(bar);
+    EXPAND(keys);
+#undef EXPAND
+
+    for (unsigned p = old_count; p < count; ++p) {
+        for (unsigned key = 0; key < HE36_LED_KEY_COUNT; ++key)
+            s_palette.keys[p][key] = (he36_led_rgb_t){24u, 24u, 24u};
+        for (unsigned led = 0; led < HE36_LED_BAR_COUNT; ++led)
+            s_palette.bar[p][led] = (he36_led_rgb_t){HE36_LED_CHANNEL_CAP, 0u, 0u};
     }
 }
+
+void he36_led_config_migrate_palette(void)
+{
+    expand_palette(HE36_LED_LEGACY_PROFILES);
+}
+
+#ifdef HE36_SEVEN_PROFILES
+void he36_led_config_migrate_five(void)
+{
+    expand_palette(HE36_LED_FIVE_PROFILES);
+}
+#endif
 #endif
 #undef PALETTE_FIELDS
 
@@ -279,6 +310,8 @@ static const he36_led_rgb_t default_caps_color = {
     HE36_LED_CHANNEL_CAP, HE36_LED_CHANNEL_CAP, HE36_LED_CHANNEL_CAP,
 };
 
+static bool s_caps_enabled, s_caps_color_changed;
+
 static he36_led_rgb_t caps_indicator_color(void)
 {
 #if HE36_COMPAT_STAGE >= 5
@@ -286,6 +319,17 @@ static he36_led_rgb_t caps_indicator_color(void)
 #else
     return default_caps_color;
 #endif
+}
+
+/* USB validity and zone power can change between foreground passes. Keep
+ * sampling them, but submit the overlay only on a visible transition. */
+static void update_caps(bool enabled)
+{
+    if (enabled != s_caps_enabled || (enabled && s_caps_color_changed)) {
+        he36_led_set_caps_indicator(enabled, caps_indicator_color());
+        s_caps_enabled = enabled;
+        s_caps_color_changed = false;
+    }
 }
 
 #if HE36_COMPAT_STAGE >= 4
@@ -404,6 +448,8 @@ static uint8_t s_press_valid[HE36_LED_KEY_COUNT];
 static uint8_t s_last_key = HE36_LED_KEY_COUNT;
 static uint8_t s_effects_ready;
 static uint8_t s_active_fx;
+/* refresh_zone runs on every profile, layer and active effect change. */
+static uint8_t s_mode[RGB_IDLE];
 static uint8_t s_gauge_key;
 static uint16_t s_gauge_peak;
 
@@ -492,6 +538,7 @@ static uint8_t refresh_zone(uint8_t zone)
         s_render_zone = RGB_IDLE;
     }
     const uint8_t mode = current_mode(zone);
+    s_mode[zone] = mode;
     const uint8_t bit = (uint8_t)(1u << zone);
     s_pending &= (uint8_t)~bit;
 #ifdef HE36_RGB_SMOOTH_30FPS
@@ -614,8 +661,8 @@ static void begin_render(uint32_t now, uint8_t keys, uint8_t bar)
 
 static void render_task(uint32_t now)
 {
-    const uint8_t keys = current_mode(RGB_KEYS);
-    const uint8_t bar = current_mode(RGB_BAR);
+    const uint8_t keys = s_mode[RGB_KEYS];
+    const uint8_t bar = s_mode[RGB_BAR];
     if (reactive_mode(keys)) {
         sample_presses(now);
     }
@@ -827,10 +874,15 @@ static void lighting_task(uint32_t now, bool guided)
         s_last_activity = now;
         s_activity = false;
         s_lighting_idle = false;
-    }
-    s_was_guided = guided;
-    if (s_timeout_ms && !guided && now - s_last_activity >= s_timeout_ms)
+        s_was_guided = guided;
+        if (s_lighting_zones == LIGHTING_ALL_ZONES)
+            return;
+    } else {
+        /* No policy transition is possible between activity and its deadline. */
+        if (!s_timeout_ms || s_lighting_idle || now - s_last_activity < s_timeout_ms)
+            return;
         s_lighting_idle = true;
+    }
 
     const uint8_t zones = !s_lighting_idle ? LIGHTING_ALL_ZONES :
         s_lighting.zone == LIGHTING_KEYS_ONLY ? 1u << RGB_BAR : 0u;
@@ -917,6 +969,7 @@ void he36_led_config_init(uint8_t initial_profile)
 #endif
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
     he36_led_set_caps_indicator(false, (he36_led_rgb_t){0});
+    s_caps_enabled = s_caps_color_changed = false;
 #if HE36_COMPAT_STAGE >= 4
 #if HE36_COMPAT_STAGE >= 5
     const uint32_t seconds = lighting_seconds(s_lighting.seconds_le);
@@ -992,7 +1045,7 @@ void he36_led_config_task_at(uint8_t profile, uint8_t layer, uint32_t now)
     static uint32_t calibration_frame;
     if (he36_cal_guided()) {
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
-        he36_led_set_caps_indicator(false, (he36_led_rgb_t){0});
+        update_caps(false);
 #endif
 #ifdef HE36_RGB_SMOOTH_30FPS
         if (!showing_calibration) {
@@ -1036,10 +1089,9 @@ void he36_led_config_task_at(uint8_t profile, uint8_t layer, uint32_t now)
 #endif
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
     uint8_t leds;
-    he36_led_set_caps_indicator((s_lighting.flags & LIGHTING_CAPS_ENABLED) &&
-        he36_led_zone_allowed(HE36_LED_KEYS) &&
-        current_mode(RGB_KEYS) != HE36_RGB_OFF && hid_keyboard_host_leds(&leds) &&
-        (leds & 2u), caps_indicator_color());
+    update_caps((s_lighting.flags & LIGHTING_CAPS_ENABLED) &&
+        he36_led_zone_allowed(HE36_LED_KEYS) && s_mode[RGB_KEYS] != HE36_RGB_OFF &&
+        hid_keyboard_host_leds(&leds) && (leds & 2u));
 #endif
     render_task(now);
 #endif
@@ -1324,8 +1376,10 @@ int he36_led_config_process(const uint8_t request[HE36_LED_REPORT_SIZE],
 #if HE36_COMPAT_STAGE >= 5
                 const bool color_changed = operation == LIGHTING_APPLY_COLOR &&
                     memcmp(&s_palette.caps_color, &color, sizeof(color)) != 0;
-                if (color_changed)
+                if (color_changed) {
                     s_palette.caps_color = color;
+                    s_caps_color_changed = true;
+                }
                 if (policy_changed || color_changed)
                     he36_settings_changed();
 #endif

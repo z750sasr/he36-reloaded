@@ -12,6 +12,9 @@ typedef enum {
     HE36_ADC_TX_FIRED = 2,
     HE36_ADC_TX_DONE = 3,
     HE36_ADC_TX_FAULT = 4,
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    HE36_ADC_TX_COPY_PENDING = 5, /* DMA disabled, ISR owns completed samples */
+#endif
 } he36_adc_tx_state_t;
 
 typedef enum {

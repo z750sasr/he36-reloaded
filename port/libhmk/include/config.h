@@ -17,7 +17,11 @@
 
 /* ---- keyboard geometry ---------------------------------------------- */
 #ifdef HE36_RGB_EFFECTS
+#ifdef HE36_SEVEN_PROFILES
+#define NUM_PROFILES 7
+#else
 #define NUM_PROFILES 5
+#endif
 #define HE36_FIFTH_PROFILE 4
 /* One EMA update per fresh bank instead of several updates on the same sample. */
 #define MATRIX_EMA_ALPHA_EXPONENT 3
@@ -91,7 +95,14 @@
  * WL_WRITE_LOG_SIZE remains defined because it is part of the library header's
  * compile-time contract; neither value reserves or addresses physical flash.
  */
-#define WL_VIRTUAL_SIZE 8192u
+#ifdef HE36_SEVEN_PROFILES
+/* Wire offsets only. Only the active profile is materialized. */
+#define WL_VIRTUAL_SIZE 8700u
+#elif defined(HE36_RGB_EFFECTS)
+#define WL_VIRTUAL_SIZE 6240u
+#else
+#define WL_VIRTUAL_SIZE 5012u
+#endif
 #define WL_WRITE_LOG_SIZE 8192u
 
 /* ---- USB identity ---------------------------------------------------- */

@@ -23,15 +23,28 @@
 
 #define HE36_ADC_MAX_SEQUENCE 16u
 
+#if defined(HE36_ADC_EARLY_BANK_SELECT) && \
+    (!defined(HE36_ADC_DMA_IRQ_SCAN) || !defined(HE36_ADC_TIMER_TRIGGERED))
+#error "Early bank selection requires timer-triggered DMA IRQ acquisition"
+#endif
+
 #ifdef HE36_ADC_TIMER_TRIGGERED
 uint32_t he36_adc_trigger_hz(void);
 #ifdef HE36_SCAN_DIAGNOSTICS
 uint32_t he36_adc_timer_clock_hz(void);
 uint32_t he36_adc_timer_armed_at(void);
 #endif
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+/* IRQ only. Finish validates TC and releases CH1 before the GPIO switch.
+ * Copy consumes that frozen buffer once. Both return 1 or -1 on fault.
+ * Rearm is forbidden until all twelve samples have been copied. */
+int he36_adc_timer_finish(void);
+int he36_adc_timer_copy_completed(uint16_t *destination);
+#else
 /* Collect a finite normal-mode DMA transaction. Returns 1 for complete or
  * -1 for fault. Only the foreground backend can return 0 for pending. */
 int he36_adc_timer_collect(uint16_t *destination);
+#endif
 /* Arm one new 12-rank transaction after the prior transaction has completed. */
 int he36_adc_timer_rearm(void);
 int he36_adc_trigger_next(void);

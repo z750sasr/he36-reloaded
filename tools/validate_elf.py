@@ -452,7 +452,7 @@ def main() -> int:
         FLASH_START = 0x08000100
         CONFIG_START = 0x0801DF00
     if args.rgb_effects:
-        SETTINGS_FLASH_START = 0x0806C000
+        SETTINGS_FLASH_START = 0x08064000
 
     c = Checker()
     try:

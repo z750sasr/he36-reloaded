@@ -110,6 +110,18 @@ report counts the load copy in fast flash and the runtime copy in slow flash.
 
 ### Persistence candidate and historical store
 
+The seven-profile Foundation RGB candidate (HMK 0x0109) reserves two 16 KiB
+slots at `0x08064000..0x0806BFFF`. A 256-byte commit page precedes 8,700 bytes
+of global and profile data and 3,132 bytes of lighting and tuning data in the
+stage 5 build. The flash writer rejects settings pages outside these two slots.
+The four- and five-profile slots below are read-only migration sources. The
+8 KiB fast-flash calibration journal retains its original address and size.
+
+The active 1,230-byte input profile, 86-byte global prefix, seven lighting
+records, and a pool of 128 draft blocks of 32 bytes live in SRAM. The input
+profiles in the last committed record and the factory template are immutable.
+Profile switches replace the active copy without programming flash.
+
 The five-profile RGB build uses two 16 KiB settings slots at
 `0x0806C000..0x08073FFF`. They hold the five libhmk profiles, lighting data
 and UTF-8 names in one committed record. It can migrate from the earlier

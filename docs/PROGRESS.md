@@ -1,5 +1,30 @@
 # Progress
 
+## One-shot playback and separate ADC experiment
+
+Both seven-profile candidates passed the Foundation simulator and 84 ELF
+checks each. The application is 94,032 bytes with standard acquisition and
+94,336 bytes with early bank selection. Each uses 20,836 bytes of static RAM.
+The host suite covers partial and invalid macros, output ownership, timer wrap,
+concurrent advanced-key types, 4,000 timer guard cases, DMA fault recovery and
+all 96 interrupted migration operations. Foundation verified the standard, experimental and restored standard
+application transfers on the same HE36. The final reboot returned to Profile 7
+with calibration generation 22. No settings command was used to save or change
+the configuration. The early switch remains disabled. See SENSORS.md for the
+paired noise measurements and the startup queue losses. Physical macro
+playback was not exercised by this read-only sampling test.
+
+## Seven-profile candidate 0x0109 - offline validation
+
+The Foundation RGB build accepts four- and five-profile settings, expands the
+lighting layout, and exposes seven profiles to hmkconf. Host tests simulate
+each of 96 interrupted operations on the first migrated save and invalid
+records with both bad and valid checksums. Input tests include held keys,
+profile cycling, macro cancellation and retry after draft exhaustion.
+The Foundation transfer simulator accepted the 93,920-byte application.
+No device operation was performed. Physical USB, calibration, RGB, flash
+persistence, power-loss recovery and sustained input performance are pending.
+
 ## ADC timing test candidate — offline implementation
 
 Built `build-adc-testing/artifacts/he36_hmk.bin` from the profile-maintenance Foundation/RGB configuration with experimental ADC sample-code (0–7) and settle-window (1–500 µs) controls. Settings are staged until explicit Save; a manual restart is required to apply them. The configurator also exposes a pause that stops only live per-key ADC snapshots, not firmware sensing or typing. Journal migration preserves the prior palette prefix and upgrades older layouts with a zero-initialized, aligned timing record.

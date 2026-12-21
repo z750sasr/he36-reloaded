@@ -1717,3 +1717,34 @@ only when the foreground TinyUSB callback confirms the bytes. Reset
 transport state at USB session boundaries while preserving logical ownership.
 The opt-in stage retains latest-state delivery and leaves the recovery and
 descriptor paths in place. [USB-P1 report](USB-P1.md)
+
+## D-054 - Keep one active input profile and migrate on explicit Save
+
+The seven-profile candidate retains the entire fast-flash calibration area.
+Splitting four profiles into that area would displace calibration and leave
+insufficient room for two independent commits. All seven profiles share a
+separate pair of slow-flash slots. Older records remain available after
+interrupted migration and to older firmware after rollback.
+
+Boot validates record geometry, checksums, version, magic and profile indices.
+It prefers the newest valid record in the highest supported profile count.
+New slots use factory defaults. The first explicit Save streams the combined
+record to the inactive slot and writes its commit header last. A changed
+draft cancels an in-progress save. Downgrade edits do not merge into a valid
+seven-profile record on re-upgrade.
+
+Unsaved input edits share 4 KiB of block storage. A packet exceeding that
+capacity returns FF, the command ID and reason 01 without applying its complete
+items. Earlier successful packets are still staged. Review and save those
+edits, then retry the failed operation. No implicit saves occur on cycling.
+
+## D-055 - Finish a macro once per trigger
+
+Each running macro owns its timer bit independently of the physical trigger.
+Further presses during playback have no effect. A new press after completion
+starts from the head. Normal completion, a bad node, an unsupported action or
+an attempt to exceed the 64-node profile pool releases that macro's tap and
+persistent owners. A profile switch or input fault still cancels all owners.
+The timer bitmap continues to run in ascending slot order. A byte for the step
+count shares the former two-byte tick field with the byte-sized tick count.
+This changes neither the saved profile format nor the size of each key state.

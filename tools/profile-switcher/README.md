@@ -4,7 +4,7 @@ A ready-to-run Windows executable is available at [`dist/HE36ProfileSwitcher.exe
 
 This utility checks running process names every five seconds and selects the mapped HE36 profile. When no configured application is running, it switches back to the configured default (Profile 1 by default).
 
-HE36 RGB-effects firmware supports five user profiles; the app exposes Profile 1–5 and sends zero-based indices 0–4. A non-RGB build supports only four and will reject Profile 5, so use five-profile RGB-effects firmware for that selection. The tool uses HMK raw HID command `0x08` to read the active profile and HE36 command `0x9D` to switch only when needed. Profile changes are runtime-only; the tool never sends the separate **Save to keyboard** command. The local `build-keyboard-priority` artifact has command `0x9D` but supports only four profiles and is not confirmed installed on the keyboard. The app will report `0x9D` as unsupported on firmware that lacks it. The command is included in the pinned libhmk patch; stock HE36 firmware does not support it.
+The seven-profile source supports Profiles 1 through 7 and sends zero-based indices 0 through 6. Rebuild older local executables to expose the two extra slots. Four- and five-profile firmware will reject slots beyond their supported range. The tool uses HMK raw HID command `0x08` to read the active profile and HE36 command `0x9D` to switch only when needed. Profile changes are runtime-only; the tool never sends the separate **Save to keyboard** command. The local `build-keyboard-priority` artifact has command `0x9D` but supports only four profiles and is not confirmed installed on the keyboard. The app will report `0x9D` as unsupported on firmware that lacks it. The command is included in the pinned libhmk patch; stock HE36 firmware does not support it.
 
 ## Setup
 
@@ -24,7 +24,7 @@ Open the rule editor by right-clicking the tray icon and selecting **Configure p
 
 Add exact executable names such as `game.exe` and choose a profile. Matching is case-insensitive. If more than one mapped app is running, the first rule wins; **Move up** and **Move down** set priority. When every mapped app exits, the default profile is selected. Rules are re-read each five-second cycle.
 
-`config.example.json` shows the file format. Profile values in the configuration and UI are 1–5; the tool converts them to firmware's zero-based profile indexes. `device` identifies the vendor HID collection and should only be changed if the device's descriptors have changed. There is no main taskbar window while monitoring; use the notification-area icon to configure or exit. You can pin the executable to the taskbar as a launch shortcut if you prefer.
+`config.example.json` shows the file format. Profile values in the configuration and UI range from 1 to 7. The tool converts them to firmware's zero-based profile indexes. `device` identifies the vendor HID collection and should only be changed if the device's descriptors have changed. There is no main taskbar window while monitoring; use the notification-area icon to configure or exit. You can pin the executable to the taskbar as a launch shortcut if you prefer.
 
 ## Commands
 

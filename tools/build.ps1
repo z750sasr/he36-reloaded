@@ -24,6 +24,9 @@
 .PARAMETER AdcDmaIrqScan
     Advance one-shot TIM4 ADC transactions from the DMA1 channel 1 interrupt.
 
+.PARAMETER AdcEarlyBankSelect
+    Experimental IRQ-only bank switch before copying the previous samples.
+
 .PARAMETER InterleavedAdcPolling
     Add bounded scan service points between existing libhmk main-loop tasks.
 
@@ -58,6 +61,7 @@ param(
     [switch]$FastScan,
     [switch]$AdcTimerTriggered,
     [switch]$AdcDmaIrqScan,
+    [switch]$AdcEarlyBankSelect,
     [switch]$PerKeyCalibration,
     [switch]$CalibrationFlashWrites,
     [switch]$KeyboardPriority,
@@ -161,6 +165,7 @@ try {
         "-DHE36_FAST_SCAN=$(if ($FastScan) { 'ON' } else { 'OFF' })",
         "-DHE36_ADC_TIMER_TRIGGERED=$(if ($AdcTimerTriggered) { 'ON' } else { 'OFF' })",
         "-DHE36_ADC_DMA_IRQ_SCAN=$(if ($AdcDmaIrqScan) { 'ON' } else { 'OFF' })",
+        "-DHE36_ADC_EARLY_BANK_SELECT=$(if ($AdcEarlyBankSelect) { 'ON' } else { 'OFF' })",
         "-DHE36_PER_KEY_CALIBRATION=$(if ($PerKeyCalibration) { 'ON' } else { 'OFF' })",
         "-DHE36_CALIBRATION_FLASH_WRITES=$(if ($CalibrationFlashWrites) { 'ON' } else { 'OFF' })",
         "-DHE36_FOUNDATION=$(if ($Foundation) { 'ON' } else { 'OFF' })",

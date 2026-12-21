@@ -22,7 +22,12 @@ typedef struct {
 #define HE36_LED_LAYER_PALETTE_SIZE (HE36_LED_LEGACY_PROFILES * HE36_LED_LAYER_BYTES)
 #ifdef HE36_RGB_EFFECTS
 #include "he36_rgb_effects.h"
-#define HE36_LED_CONFIG_PROFILES 5u
+#define HE36_LED_FIVE_PROFILES 5u
+#ifdef HE36_SEVEN_PROFILES
+#define HE36_LED_CONFIG_PROFILES 7u
+#else
+#define HE36_LED_CONFIG_PROFILES HE36_LED_FIVE_PROFILES
+#endif
 #define HE36_PROFILE_NAME_BYTES 24u
 #define HE36_LED_RGB_BYTES (HE36_LED_LAYER_BYTES + 2u * sizeof(he36_rgb_settings_t) + \
     HE36_FN_LAYERS * (HE36_LED_BAR_COUNT * sizeof(he36_led_rgb_t) + 1u))
@@ -47,7 +52,18 @@ typedef struct {
 #else
 #define HE36_LED_PALETTE_SIZE HE36_LED_PRE_TUNING_PALETTE_SIZE
 #endif
+/* Previous journal prefixes, independent of the new profile count. */
+#define HE36_LED_FIVE_NAMED_SIZE (HE36_LED_FIVE_PROFILES * \
+    (HE36_LED_RGB_BYTES + HE36_PROFILE_NAME_BYTES + 1u))
+#define HE36_LED_FIVE_PRE_TUNING_SIZE (HE36_LED_FIVE_NAMED_SIZE + \
+    HE36_LED_FIVE_PROFILES * HE36_RGB_KEY_PRESETS)
+#define HE36_LED_FIVE_ADC_SIZE (HE36_LED_FIVE_PRE_TUNING_SIZE + 1u + sizeof(he36_adc_tuning_t))
+#define HE36_LED_FIVE_POLICY_SIZE (HE36_LED_FIVE_ADC_SIZE + 8u)
+#define HE36_LED_FIVE_PALETTE_SIZE (HE36_LED_FIVE_POLICY_SIZE + 4u)
 void he36_led_config_migrate_palette(void);
+#ifdef HE36_SEVEN_PROFILES
+void he36_led_config_migrate_five(void);
+#endif
 void he36_profile_name_command(const uint8_t request[64], uint8_t response[64]);
 void he36_profile_clear_name(uint8_t profile);
 #else

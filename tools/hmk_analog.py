@@ -6,6 +6,7 @@ Examples::
     python tools/hmk_analog.py config
     python tools/hmk_analog.py snapshot
     python tools/hmk_analog.py snapshot --json
+    python tools/hmk_analog.py raw-noise --samples 384
     python tools/hmk_analog.py watch --key 12 --seconds 30
     python tools/hmk_analog.py measure --key 12
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+import random
 import struct
 import sys
 import time
@@ -246,7 +248,7 @@ def summarize_cycles(rest: Iterable[AnalogSample],
 class WindowsRawHid:
     """Minimal overlapped I/O for the libhmk raw-HID interrupt endpoints."""
 
-    def __init__(self, path: str, timeout_ms: int = 1500):
+    def __init__(self, path: str, timeout_ms: int = 1500, *, exclusive: bool = False):
         import ctypes
         from ctypes import wintypes as w
 
@@ -283,7 +285,9 @@ class WindowsRawHid:
         k.CancelIoEx.restype = w.BOOL
         k.CloseHandle.argtypes = [w.HANDLE]
 
-        self.handle = k.CreateFileW(path, 0xC0000000, 0x03, None, 3,
+        # Simultaneous clients receive each other's input reports. Measurements
+        # that require paired requests can opt out of shared access.
+        self.handle = k.CreateFileW(path, 0xC0000000, 0 if exclusive else 0x03, None, 3,
                                     0x40000000, None)  # read/write, overlapped
         if self.handle in (None, 0, ctypes.c_void_p(-1).value):
             raise OSError(ctypes.get_last_error(), "cannot open " + path)
@@ -413,7 +417,7 @@ class WindowsRawHid:
         return decode_analog_reply(self.ask_command(analog_request(offset)), offset)
 
 
-def open_keyboard():
+def open_keyboard(*, exclusive=False):
     if sys.platform != "win32":
         raise RuntimeError("the live raw-HID reader currently requires Windows")
     import keycheck  # Uses the project's tested HID interface enumerator.
@@ -428,11 +432,13 @@ def open_keyboard():
     if not candidates:
         raise RuntimeError("the enumerated device has no raw-HID interface "
                            "(expected MI_02; this may be the custom HE36 image)")
+    if exclusive and len(candidates) != 1:
+        raise RuntimeError("raw-noise requires a single keyboard")
     failures = []
     for path in candidates:
         dev = None
         try:
-            dev = WindowsRawHid(path)
+            dev = WindowsRawHid(path, exclusive=exclusive)
             dev.ask_analog(0)  # identify the libhmk raw-HID endpoint safely
             return dev
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
@@ -441,6 +447,41 @@ def open_keyboard():
                 dev.close()
     raise RuntimeError("no libhmk raw-HID interface answered COMMAND_ANALOG_INFO:\n  "
                        + "\n  ".join(failures))
+
+
+def capture_raw_noise(dev, samples: int) -> list[list[int]]:
+    """Read asynchronous raw snapshots, not the filtered analog-info values."""
+    if not 2 <= samples <= 4096:
+        raise ValueError("expected 2 to 4096 samples per key")
+    values = [[] for _ in range(KEY_COUNT)]
+    order = list(range(KEY_COUNT))
+    rng = random.Random(3607)  # identical order across trials, varying USB phase
+    request_id = 700000
+    generation = None
+    for _ in range(samples):
+        rng.shuffle(order)
+        for key in order:
+            request_id += 1
+            request = struct.pack("<BBBIB56x", 0xA5, 1, 2, request_id, key)
+            reply = dev.ask_command(request)
+            if (len(reply) != RAW_REPORT_LEN or reply[:4] != bytes([0xA5, 1, 2, 0])
+                    or reply[4:8] != request[3:7] or reply[12] != key):
+                raise ValueError("mismatched calibration key reply")
+            if generation is None:
+                generation = reply[8:12]
+            raw, logical = struct.unpack_from("<HH", reply, 13)
+            if raw + logical != 4095 or reply[8:12] != generation:
+                raise ValueError("inconsistent raw sample or calibration changed")
+            values[key].append(raw)
+    return values
+
+
+def command_raw_noise(dev, args) -> int:
+    data = capture_raw_noise(dev, args.samples)
+    print(json.dumps([dict(key=i, mean=statistics.mean(v), sd=statistics.pstdev(v),
+                           peak_to_peak=max(v) - min(v), raw=v)
+                      for i, v in enumerate(data)]))
+    return 0
 
 
 def read_all(dev: WindowsRawHid) -> list[AnalogSample]:
@@ -715,6 +756,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    noise = sub.add_parser("raw-noise", help="sample unfiltered ADC values with keys at rest")
+    noise.add_argument("--samples", type=int, default=384, help="samples per key (2-4096)")
     snapshot = sub.add_parser("snapshot", help="read all 36 keys once")
     snapshot.add_argument("--json", action="store_true")
     sub.add_parser("config", help="read saved ADC tuning and active scan configuration")
@@ -752,12 +795,13 @@ def main(argv: list[str] | None = None) -> int:
             (args.command in ("scan-telemetry", "usb-perf") and not 0 < args.seconds <= 120)):
         parser.error("interval/durations must be positive and repetitions at least one")
     try:
-        dev = open_keyboard()
+        dev = open_keyboard(exclusive=args.command == "raw-noise")
     except (OSError, RuntimeError) as exc:
         print("cannot connect to libhmk: %s" % exc, file=sys.stderr)
         return 2
     try:
         return {"snapshot": command_snapshot,
+                "raw-noise": command_raw_noise,
                 "config": command_config,
                 "scan-telemetry": command_scan_telemetry,
                 "usb-perf": command_usb_perf,

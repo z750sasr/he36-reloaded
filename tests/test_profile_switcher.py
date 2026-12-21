@@ -54,10 +54,16 @@ class ConfigurationTests(unittest.TestCase):
         packet = switcher.make_report(switcher.SET_ACTIVE_PROFILE, [4])
         self.assertEqual(packet[:3], bytes([0x9D, 4, 0]))
 
+    def test_all_seven_profile_numbers_round_trip_to_wire_indices(self):
+        for number in range(1, 8):
+            config = switcher.validate_config({"default_profile": number})
+            packet = switcher.make_report(switcher.SET_ACTIVE_PROFILE, [config["default_profile"]])
+            self.assertEqual(packet[:3], bytes([0x9D, number - 1, 0]))
+
     def test_invalid_paths_profiles_and_duplicate_process_names_are_rejected(self):
         invalid = [
             {"rules": [{"process": "C:/Games/game.exe", "profile": 1}]},
-            {"rules": [{"process": "game.exe", "profile": 6}]},
+            {"rules": [{"process": "game.exe", "profile": 8}]},
             {"rules": [{"process": "game.exe", "profile": 1}, {"process": "GAME.EXE", "profile": 2}]},
         ]
         for config in invalid:

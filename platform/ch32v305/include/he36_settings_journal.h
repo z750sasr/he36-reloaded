@@ -8,8 +8,14 @@
 #define HE36_SETTINGS_LEGACY_SLOT_SIZE 8192u
 #define HE36_SETTINGS_FLASH_END   0x08078000u
 #ifdef HE36_RGB_EFFECTS
-#define HE36_SETTINGS_FLASH_START 0x0806C000u
+#define HE36_SETTINGS_FIVE_START  0x0806C000u
+#ifdef HE36_SEVEN_PROFILES
+#define HE36_SETTINGS_FLASH_START 0x08064000u
+#define HE36_SETTINGS_WRITE_END   HE36_SETTINGS_FIVE_START
+#else
+#define HE36_SETTINGS_FLASH_START HE36_SETTINGS_FIVE_START
 #define HE36_SETTINGS_WRITE_END   HE36_SETTINGS_LEGACY_START
+#endif
 #define HE36_SETTINGS_SLOT_SIZE   16384u
 #else
 #define HE36_SETTINGS_FLASH_START HE36_SETTINGS_LEGACY_START
@@ -34,6 +40,9 @@ typedef struct {
     uint32_t lighting_policy_size;
 #endif
     uint32_t *loaded_config_size;
+#ifdef HE36_SEVEN_PROFILES
+    uint32_t *loaded_lighting_size;
+#endif
 } he36_settings_data_t;
 
 typedef enum {

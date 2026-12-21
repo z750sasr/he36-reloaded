@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 import io
 import json
+import os
 import pathlib
 import struct
 import sys
@@ -52,7 +53,7 @@ class AnalogProtocolTests(unittest.TestCase):
     def test_scan_diagnostics_command_is_available_without_counters(self):
         source = (ROOT / "port/libhmk/analog.c").read_text(encoding="utf-8")
         header = (ROOT / "port/libhmk/include/he36_analog.h").read_text(encoding="utf-8")
-        commands = (ROOT.parent / "libhmk/src/commands.c").read_text(encoding="utf-8")
+        commands = (pathlib.Path(os.environ.get("HE36_TEST_LIBHMK", ROOT.parent / "libhmk")) / "src/commands.c").read_text(encoding="utf-8")
 
         self.assertIn("#ifdef HE36_FOUNDATION_APP\n#ifdef HE36_SCAN_DIAGNOSTICS", source)
         self.assertIn("response[0] = HE36_COMMAND_SCAN_DIAGNOSTICS;", source)
@@ -220,6 +221,32 @@ class AnalogProtocolTests(unittest.TestCase):
         self.assertFalse(result["usb_performance_timing_available"])
         self.assertEqual(result["processed_matrix_hz"], 8_000)
         self.assertEqual(result["keyboard_completed"], 1)
+
+    def test_raw_noise_reads_only_unfiltered_key_samples(self):
+        def reply(request):
+            self.assertEqual(request[:3], bytes([0xA5, 1, 2]))
+            self.assertEqual(request[8:], bytes(56))
+            key = request[7]
+            return bytearray(struct.pack("<4B4sIBHHH45x", 0xA5, 1, 2, 0, request[3:7],
+                                         22, key, 2048 + key, 2047 - key, 1234))
+
+        dev = SimpleNamespace(ask_command=reply)
+        self.assertEqual(analog.capture_raw_noise(dev, 2),
+                         [[2048 + i] * 2 for i in range(36)])
+        for index in (0, 1, 2, 3, 4, 12, 13, 15):
+            def bad(request):
+                data = reply(request)
+                data[index] ^= 1
+                return data
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                analog.capture_raw_noise(SimpleNamespace(ask_command=bad), 2)
+
+        def changing(request):
+            data = reply(request)
+            data[8] ^= request[3] & 1
+            return data
+        with self.assertRaises(ValueError):
+            analog.capture_raw_noise(SimpleNamespace(ask_command=changing), 2)
 
     def test_request_is_read_only_analog_command(self):
         packet = analog.analog_request(21)

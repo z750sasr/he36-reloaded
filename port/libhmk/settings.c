@@ -25,12 +25,50 @@ _Static_assert(LEGACY_CONFIG_SIZE + HE36_LED_RGB_PALETTE_SIZE <=
                HE36_SETTINGS_LEGACY_SLOT_SIZE - HE36_SETTINGS_PAGE_SIZE,
                "legacy record exceeds its slot");
 
+#ifdef HE36_SEVEN_PROFILES
+#include "he36_profile_cache.h"
+#define FIVE_CONFIG_SIZE (offsetof(eeconfig_t, profiles[5]) + sizeof(uint32_t))
+_Static_assert(LEGACY_CONFIG_SIZE == 5010u && FIVE_CONFIG_SIZE == 6240u &&
+               sizeof(eeconfig_t) == 8700u, "journal migration ABI");
+#else
 const eeconfig_profile_t *he36_saved_fifth_profile;
+#endif
 bool he36_input_suppressed;
 static bool s_migrated;
 
 bool he36_settings_migrated(void) { return s_migrated; }
 
+#ifdef HE36_SEVEN_PROFILES
+bool he36_profiles_validate(const uint8_t *record, uint32_t size, uint32_t lighting)
+{
+    he36_global_t header;
+    uint32_t end;
+    const unsigned count = size == sizeof(eeconfig_t) ? 7u : size == FIVE_CONFIG_SIZE ? 5u : 4u;
+    if (size != sizeof(eeconfig_t) && size != FIVE_CONFIG_SIZE && size != LEGACY_CONFIG_SIZE)
+        return false;
+    memcpy(&header, record, sizeof(header));
+    memcpy(&end, record + size - sizeof(end), sizeof(end));
+    if (header.magic_start != EECONFIG_MAGIC_START || end != EECONFIG_MAGIC_END ||
+        header.version != (count == 7 ? EECONFIG_VERSION : count == 5 ? 0x0106 : 0x0105) ||
+        header.current_profile >= count || header.last_non_default_profile >= count)
+        return false;
+
+    if (count == 7)
+        return lighting == HE36_LED_PALETTE_SIZE || lighting == HE36_LED_NAMED_PALETTE_SIZE ||
+               lighting == HE36_LED_PRE_TUNING_PALETTE_SIZE ||
+               lighting == HE36_LED_ADC_TUNING_PREFIX_SIZE
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+               || lighting == HE36_LED_LIGHTING_PREFIX_SIZE
+#endif
+               ;
+    return lighting == HE36_LED_BASE_PALETTE_SIZE || lighting == HE36_LED_LAYER_PALETTE_SIZE ||
+           lighting == HE36_LED_RGB_PALETTE_SIZE || lighting == HE36_LED_FIVE_NAMED_SIZE ||
+           lighting == HE36_LED_FIVE_PRE_TUNING_SIZE ||
+           (count == 5 && (lighting == HE36_LED_FIVE_ADC_SIZE ||
+                           lighting == HE36_LED_FIVE_POLICY_SIZE ||
+                           lighting == HE36_LED_FIVE_PALETTE_SIZE));
+}
+#else
 static void use_saved_fifth_profile(void)
 {
     const eeconfig_t *saved = he36_settings_journal_config();
@@ -54,16 +92,25 @@ static bool migrate_four_profiles(void)
     return true;
 }
 #endif
+#endif
 
 void he36_settings_init(void)
 {
 #ifdef HE36_RGB_EFFECTS
     uint32_t loaded_config_size;
     s_migrated = false;
+#ifdef HE36_SEVEN_PROFILES
+    uint32_t loaded_lighting_size;
+#else
     he36_saved_fifth_profile = NULL;
 #endif
+#endif
     const he36_settings_data_t data = {
+#ifdef HE36_SEVEN_PROFILES
+        .loaded_lighting_size = &loaded_lighting_size,
+#else
         .config = wl_cache,
+#endif
         .config_size = sizeof(eeconfig_t),
         .lighting = he36_led_config_palette(),
         .lighting_size = HE36_LED_PALETTE_SIZE,
@@ -82,6 +129,16 @@ void he36_settings_init(void)
 #endif
     };
     if (he36_settings_journal_load(&data)) {
+#ifdef HE36_SEVEN_PROFILES
+        s_migrated = loaded_config_size != sizeof(eeconfig_t);
+        if (s_migrated) {
+            if (loaded_lighting_size <= HE36_LED_RGB_PALETTE_SIZE)
+                he36_led_config_migrate_palette();
+            else
+                he36_led_config_migrate_five();
+        }
+        he36_led_config_palette_loaded();
+#else
         const eeconfig_t *config = (const eeconfig_t *)wl_cache;
 #ifdef HE36_RGB_EFFECTS
         const bool legacy = loaded_config_size == LEGACY_CONFIG_SIZE;
@@ -103,6 +160,7 @@ void he36_settings_init(void)
             memset(wl_cache, 0xFF, WL_VIRTUAL_SIZE);
             he36_settings_journal_changed();
         }
+#endif
     }
 }
 
@@ -113,7 +171,7 @@ void he36_settings_changed(void)
 
 void he36_settings_config_changed(uint32_t offset, uint32_t length)
 {
-#ifdef HE36_RGB_EFFECTS
+#if defined(HE36_RGB_EFFECTS) && !defined(HE36_SEVEN_PROFILES)
     if (offset < FIFTH_PROFILE_OFFSET + sizeof(eeconfig_profile_t) &&
         offset + length > FIFTH_PROFILE_OFFSET) {
         he36_saved_fifth_profile = NULL;
@@ -163,7 +221,7 @@ bool he36_settings_task_at(uint32_t now)
 #ifdef HE36_ADC_DMA_IRQ_SCAN
         he36_sensor_resume();
 #endif
-#ifdef HE36_RGB_EFFECTS
+#if defined(HE36_RGB_EFFECTS) && !defined(HE36_SEVEN_PROFILES)
         if (he36_settings_journal_status() == HE36_SETTINGS_SAVED) {
             use_saved_fifth_profile();
         }

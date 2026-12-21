@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 POLL_SECONDS = 5
-PROFILE_COUNT = 5  # HE36 RGB-effects firmware supports user profiles 1–5.
+PROFILE_COUNT = 7  # Older firmware rejects unsupported slots.
 COMMAND_TIMEOUT_MS = 1200
 REPORT_BYTES = 64
 GET_PROFILE = 0x08

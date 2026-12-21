@@ -9,12 +9,26 @@ void test_adc_timing(void)
 
     HE36_CHECK_EQ(he36_adc_timer_plan_make(1u, 12u, 12000000u,
                                             144000000u, &plan), 0);
-    /* No extra conversion-time delay: the settle interval alone sets CCR4. */
+    /* CCR4 includes the settle interval and guard, without ADC conversion time. */
     HE36_CHECK_EQ(plan.trigger_hz, 29411u);
     HE36_CHECK_EQ(plan.delay_ticks, 2016u);
     HE36_CHECK_EQ(plan.prescaler, 0u);
     HE36_CHECK_EQ(plan.autoreload, 2017u);
     HE36_CHECK_EQ(plan.compare, 2016u);
+
+    /* Switching early must never trade the 2 us guard for throughput.
+     * Cover every supported setting, including the prescaler transition. */
+    for (unsigned settle = 1; settle <= 500u; ++settle) {
+        for (unsigned sample = 0; sample < 8u; ++sample) {
+            HE36_CHECK_EQ(he36_adc_timer_plan_make(sample, settle, 12000000u,
+                                                   144000000u, &plan), 0);
+            const uint32_t divider = (uint32_t)plan.prescaler + 1u;
+            const uint32_t minimum = (settle + 2u) * 144u;
+            HE36_CHECK_EQ(plan.compare * divider, plan.delay_ticks);
+            HE36_CHECK(plan.delay_ticks >= minimum && plan.delay_ticks < minimum + divider);
+            HE36_CHECK(plan.compare < plan.autoreload);
+        }
+    }
 
     /* Long sample time dominates the target interval; do not claim 24 kHz. */
     HE36_CHECK_EQ(he36_adc_timer_plan_make(7u, 12u, 12000000u,

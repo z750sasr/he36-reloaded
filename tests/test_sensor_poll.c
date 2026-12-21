@@ -37,6 +37,38 @@ static int s_trigger_result;
 static int s_rearm_result;
 static he36_adc_failure_reason_t s_last_failure_reason;
 
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+/* Exercise real scanner GPIO writes with a simulated active-low switch. A
+ * rejected completion must leave the old bank selected until fault shutdown. */
+enum dma_phase { STOPPED, ARMED, VALIDATED, COPIED, REARMED };
+static enum dma_phase s_phase;
+static unsigned s_selected, s_finished, s_activations, s_completed_copies;
+static uint32_t s_selection_time;
+static int s_copy_fault;
+
+void he36_gpio_write(he36_gpio_regs_t *port, uint32_t mask, uint32_t value)
+{
+    unsigned bank = port == HE36_GPIOC && mask == (1u << 13) ? 0u :
+                    port == HE36_GPIOC && mask == (1u << 14) ? 1u :
+                    port == HE36_GPIOB && mask == (1u << 10) ? 2u : HE36_BANK_COUNT;
+    HE36_CHECK(bank < HE36_BANK_COUNT);
+    if (value) {
+        HE36_CHECK_EQ(value, mask);
+        if (bank == s_selected) {
+            HE36_CHECK(s_phase == STOPPED || s_phase == VALIDATED);
+            s_selected = HE36_BANK_COUNT;
+        }
+    } else {
+        HE36_CHECK_EQ(s_selected, HE36_BANK_COUNT); /* break-before-make */
+        HE36_CHECK(s_phase == STOPPED || s_phase == VALIDATED);
+        HE36_CHECK_EQ(bank, s_phase == STOPPED ? 0u : (s_finished + 1u) % HE36_BANK_COUNT);
+        s_selected = bank;
+        s_selection_time = s_fake_time;
+        ++s_activations;
+    }
+}
+#endif
+
 uint64_t he36_micros(void) { return s_fake_time; }
 void he36_delay_us(uint32_t microseconds) { s_fake_time += microseconds; }
 uint32_t he36_clock_hz(void) { return 144000000u; }
@@ -77,9 +109,45 @@ int he36_adc_trigger_next(void)
 #ifdef HE36_ADC_DMA_IRQ_SCAN
     HE36_CHECK_EQ(s_irq_enabled, 1);
 #endif
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    HE36_CHECK(s_phase == STOPPED || s_phase == REARMED);
+    HE36_CHECK(s_selected < HE36_BANK_COUNT);
+    if (s_phase == REARMED)
+        HE36_CHECK_EQ(s_fake_time - s_selection_time, 3u); /* copy + rearm */
+    s_phase = ARMED;
+#endif
     s_trigger_next_calls++;
     return s_trigger_result;
 }
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+int he36_adc_timer_finish(void)
+{
+    HE36_CHECK_EQ(s_phase, ARMED);
+    HE36_CHECK(s_selected < HE36_BANK_COUNT);
+    ++s_timer_collect_calls;
+    if (s_timer_result_index >= s_timer_result_count) return 0;
+    const int result = s_timer_results[s_timer_result_index++];
+    if (result == 1) {
+        s_finished = s_selected;
+        s_phase = VALIDATED;
+    }
+    return result;
+}
+
+int he36_adc_timer_copy_completed(uint16_t *destination)
+{
+    HE36_CHECK_EQ(s_phase, VALIDATED);
+    HE36_CHECK_EQ(s_selected, (s_finished + 1u) % HE36_BANK_COUNT);
+    if (s_copy_fault) return -1;
+    for (unsigned i = 0; i < HE36_COLUMN_COUNT; i++)
+        destination[i] = (uint16_t)(s_copy_value + i);
+    s_fake_time += 2u;
+    ++s_completed_copies;
+    ++s_passes;
+    s_phase = COPIED;
+    return 1;
+}
+#else
 int he36_adc_timer_collect(uint16_t *destination)
 {
     s_timer_collect_calls++;
@@ -93,8 +161,15 @@ int he36_adc_timer_collect(uint16_t *destination)
     }
     return result;
 }
+#endif
 int he36_adc_timer_rearm(void)
 {
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    HE36_CHECK_EQ(s_phase, COPIED);
+    HE36_CHECK_EQ(s_selected, (s_finished + 1u) % HE36_BANK_COUNT);
+    s_phase = REARMED;
+    ++s_fake_time;
+#endif
     s_timer_rearm_calls++;
     return s_rearm_result;
 }
@@ -118,7 +193,13 @@ int he36_adc_copy_settled_pass(uint16_t *destination, uint32_t selected_at,
 #ifdef HE36_ADC_DMA_IRQ_SCAN
 void he36_adc_dma_irq_enable(void) { s_irq_enabled = 1; }
 void he36_adc_dma_irq_disable(void) { s_irq_enabled = 0; }
-void he36_adc_stop(void) { he36_adc_dma_irq_disable(); }
+void he36_adc_stop(void)
+{
+    he36_adc_dma_irq_disable();
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    s_phase = STOPPED;
+#endif
+}
 int he36_adc_dma_irq_start(void)
 {
     he36_adc_dma_irq_enable();
@@ -139,6 +220,12 @@ static void setup(void)
 {
     memset(g_test_gpio, 0, sizeof(g_test_gpio));
     s_fake_time = 0u;
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    s_phase = STOPPED;
+    s_selected = HE36_BANK_COUNT;
+    s_activations = s_completed_copies = 0;
+    s_copy_fault = 0;
+#endif
     s_passes = 0u;
     s_flags = 0u;
     s_last_flags = 0u;
@@ -225,8 +312,62 @@ static void irq_sample(int result, uint16_t first_sample)
 }
 #endif
 
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+static void test_early_switch_faults(void)
+{
+    /* The fake copy and rearm cross wrap while the next bank settles. */
+    setup();
+    s_fake_time = UINT32_MAX - 1u;
+    irq_sample(1, 3000u);
+    HE36_CHECK_EQ(s_fake_time, 1u);
+    HE36_CHECK_EQ(s_selected, 1u);
+    HE36_CHECK_EQ(s_completed_copies, 1u);
+    HE36_CHECK_EQ(he36_sensor_poll(), 1);
+    HE36_CHECK_EQ(g_he36_scan.raw[11], 3011u);
+    s_fake_time = 27u;
+    irq_sample(1, 3100u);
+    /* Bank 1 was selected at UINT32_MAX - 1. Its copy finishes at 29,
+     * before the 1 us simulated rearm. Measure the original bank's age. */
+    HE36_CHECK_EQ(g_he36_scan_perf.max_bank_ticks, 31u);
+#if HE36_DETAILED_PERF_TIMING
+    HE36_CHECK_EQ(g_he36_scan_timings.select_to_arm.count, 2u);
+    HE36_CHECK_EQ(g_he36_scan_timings.select_to_arm.max, 3u);
+    HE36_CHECK_EQ(g_he36_scan_timings.rearm.max, 1u);
+    HE36_CHECK_EQ(g_he36_scan_timings.bank_interval.max, 29u);
+#endif
+    HE36_CHECK_EQ(he36_sensor_poll(), 1);
+    HE36_CHECK_EQ(g_he36_scan.raw[12], 3100u);
+
+    for (unsigned failure = 0; failure < 4u; ++failure) {
+        setup();
+        s_copy_fault = failure == 1u;
+        s_rearm_result = failure == 2u ? -1 : 0;
+        s_trigger_result = failure == 3u ? -1 : 0;
+        irq_sample(failure == 0u ? -1 : 1, 3700u);
+        HE36_CHECK_EQ(s_activations, failure == 0u ? 1u : 2u);
+        HE36_CHECK_EQ(s_completed_copies, failure < 2u ? 0u : 1u);
+        HE36_CHECK_EQ(s_timer_rearm_calls, failure < 2u ? 0u : 1u);
+        HE36_CHECK_EQ(s_trigger_next_calls, failure == 3u ? 2u : 1u);
+        HE36_CHECK_EQ(s_selected, HE36_BANK_COUNT);
+        HE36_CHECK_EQ(s_irq_enabled, 0);
+        HE36_CHECK_EQ(g_he36_scan_counters.published_banks, 0u);
+        s_copy_fault = s_rearm_result = s_trigger_result = 0;
+        HE36_CHECK_EQ(he36_sensor_poll(), 0);
+        HE36_CHECK_EQ(g_he36_scan_counters.restarts, 1u);
+        HE36_CHECK_EQ(s_selected, 0u);
+        irq_sample(1, 1300u);
+        HE36_CHECK_EQ(he36_sensor_poll(), 1);
+        HE36_CHECK_EQ(g_he36_scan.raw[0], 1300u);
+        HE36_CHECK_EQ(g_he36_scan.seq, 0u);
+    }
+}
+#endif
+
 void test_sensor_poll(void)
 {
+#ifdef HE36_ADC_EARLY_BANK_SELECT
+    test_early_switch_faults();
+#endif
     test_all_36_raw_publication();
 #ifdef HE36_ADC_DMA_IRQ_SCAN
     HE36_CHECK_EQ(g_he36_scan.seq, 1u);

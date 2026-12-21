@@ -469,7 +469,7 @@ static void make_legacy_record(void)
     const uint16_t old_version = 0x0105;
     uint8_t *slot = s_settings_flash + HE36_SETTINGS_LEGACY_START - HE36_SETTINGS_FLASH_START;
     uint8_t *payload = slot + HE36_SETTINGS_PAGE_SIZE;
-    memcpy(payload, wl_cache, profile_end);
+    assert(wear_leveling_read(0, payload, profile_end));
     memcpy(payload + offsetof(eeconfig_t, version), &old_version, sizeof(old_version));
     memcpy(payload + profile_end, &end_magic, sizeof(end_magic));
     memset(payload + config_size, 0, HE36_LED_RGB_PALETTE_SIZE);
@@ -505,10 +505,22 @@ static void test_five_profile_storage(void)
     wear_leveling_init();
     eeconfig_init();
     he36_led_config_init(eeconfig->current_profile);
+#ifdef HE36_SEVEN_PROFILES
+    assert(he36_settings_migrated());
+    eeconfig_profile_t migrated;
+    he36_read_profile(2, &migrated);
+    assert(migrated.actuation_map[0].actuation_point == 72u);
+    for (unsigned i = 4; i < NUM_PROFILES; ++i) {
+        he36_read_profile(i, &migrated);
+        assert(migrated.actuation_map[0].actuation_point == DEFAULT_ACTUATION_POINT);
+        assert(migrated.keymap[0][25] != 0u);
+    }
+#else
     assert(he36_settings_migrated() && !he36_saved_fifth_profile);
     assert(eeconfig->profiles[2].actuation_map[0].actuation_point == 72u);
     assert(eeconfig->profiles[4].actuation_map[0].actuation_point == DEFAULT_ACTUATION_POINT);
     assert(eeconfig->profiles[4].keymap[0][25] != 0u);
+#endif
     uint8_t color[3] = {0u};
     assert(he36_led_config_get_keys(2u, 0u, 0u, 1u, color) && color[0] == 14u);
     assert(he36_led_config_get_keys(4u, 0u, 0u, 1u, color) && color[0] == 24u);
@@ -526,11 +538,17 @@ static void test_five_profile_storage(void)
 
     s_settings_fail_at = s_settings_writes + 7u;
     save(HE36_SETTINGS_FLASH_ERROR);
+#ifndef HE36_SEVEN_PROFILES
     assert(!he36_saved_fifth_profile);
+#else
+#endif
     assert(he36_crc32(old, HE36_SETTINGS_LEGACY_SLOT_SIZE) == old_crc);
     s_settings_fail_at = 0u;
     save(HE36_SETTINGS_SAVED);
+#ifndef HE36_SEVEN_PROFILES
     assert(he36_saved_fifth_profile && &CURRENT_PROFILE == he36_saved_fifth_profile);
+#else
+#endif
 
     /* Model the previous five-profile release by truncating just the FX table. */
     uint8_t *slot = s_settings_flash;
@@ -554,16 +572,28 @@ static void test_five_profile_storage(void)
 
     const actuation_t draft = {.actuation_point = 12u};
     assert(EECONFIG_WRITE(profiles[4].actuation_map[0], &draft));
+#ifndef HE36_SEVEN_PROFILES
     assert(!he36_saved_fifth_profile && CURRENT_PROFILE.actuation_map[0].actuation_point == 12u);
+#else
+    assert(CURRENT_PROFILE.actuation_map[0].actuation_point == 12u);
+#endif
     uint8_t set_fx[64] = {HE36_COMMAND_RGB_EFFECT, 4, 0, 1,
                          HE36_RGB_STATIC, 3, 0, 100, 32, 0, 0, 0, HE36_RGB_FX_GAUGE + 1};
     assert(he36_led_config_process(set_fx, reply) && !reply[1]);
     save(HE36_SETTINGS_SAVED);
+#ifndef HE36_SEVEN_PROFILES
     assert(he36_saved_fifth_profile && CURRENT_PROFILE.actuation_map[0].actuation_point == 12u);
+#else
+    assert(CURRENT_PROFILE.actuation_map[0].actuation_point == 12u);
+#endif
 
     wear_leveling_init();
     eeconfig_init();
+#ifndef HE36_SEVEN_PROFILES
     assert(!he36_settings_migrated() && &CURRENT_PROFILE == he36_saved_fifth_profile);
+#else
+    assert(!he36_settings_migrated());
+#endif
     he36_profile_name_command(rename, reply);
     assert(reply[3] == 4u && memcmp(reply + 4, rename + 4, 4) == 0);
     assert(he36_led_config_process(get_fx, reply) && !reply[1]);
@@ -587,6 +617,7 @@ static void cycle_sample(uint8_t key, uint8_t distance, bool pressed)
 {
     key_matrix[key].distance = distance;
     key_matrix[key].is_pressed = pressed;
+    layout_matrix_changed();
     layout_task();
 }
 
@@ -903,7 +934,9 @@ static void test_lighting_persistence(void)
     assert(he36_adc_tuning_set(6, 17));
     uint8_t *const palette = he36_led_config_palette();
     const he36_settings_data_t previous = {
+#ifndef HE36_SEVEN_PROFILES
         .config = wl_cache,
+#endif
         .config_size = sizeof(eeconfig_t),
         .lighting = palette,
         .lighting_size = HE36_LED_ADC_TUNING_PREFIX_SIZE,
@@ -1028,8 +1061,14 @@ static void test_flash_gate(void)
 }
 #endif
 
+#include "test_palette_migration.h"
+#ifdef HE36_SEVEN_PROFILES
+#include "test_profile_cache.h"
+#include "test_profile_migration.h"
+#endif
 int main(void)
 {
+    test_palette_migration();
     test_install();
     test_renderer();
     test_precomputed_geometry();
@@ -1063,6 +1102,10 @@ int main(void)
 #endif
 #ifdef HE36_CALIBRATION_FLASH_WRITES
     test_flash_gate();
+#endif
+#ifdef HE36_SEVEN_PROFILES
+    test_profile_cache();
+    test_profile_migration();
 #endif
     puts("RGB, settings, suppression, and physical profile-cycle checks passed");
     return 0;

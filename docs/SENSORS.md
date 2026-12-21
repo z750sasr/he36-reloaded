@@ -247,3 +247,62 @@ When an authorized sensor-validation plan exists, it should identify the exact
 image and digest, safe read method, tested key indices, expected movement, and
 stop conditions. Do not treat old captures or source/build results as current
 device evidence.
+
+## Early bank selection experiment
+
+The opt-in Foundation application switch -AdcEarlyBankSelect requires the
+timer DMA interrupt backend. After validation of the completed transaction,
+TIM4 and DMA1 channel 1 must be disabled and fenced before the GPIO switch.
+The CPU then owns the frozen buffer until all twelve samples have been
+copied. Rearm is forbidden in this intermediate state. The snapshot retains
+the previous bank identity, generation and diagnostic selection timestamp.
+The next bank settles throughout the copy and rearm and still receives the
+full configured TIM4 delay and 2 microsecond guard. The additional physical
+settling interval has not been measured with a scope.
+
+For offline comparison of captures, tools/hmk_analog.py raw-noise reads
+calibration command 0xA5 operation 2 on an exclusive raw HID handle. The
+readings are asynchronous snapshots of the most recent unfiltered ADC
+value. Each round samples all 36 keys in a reproducibly shuffled order.
+Compare the same key at rest across runs with unchanged tuning and lighting.
+Filtered analog-info readings cannot establish raw noise improvement.
+
+## One-shot hardware comparison on Profile 7
+
+Measured on one HE36 via Foundation USB, in standard, early, early, standard
+order. The two middle trials used the same boot. The first reboot selected
+Profile 7 after Profile 1 was active before the update. All four trials
+used Profile 7, sample code 1, a configured 5 us settle interval, the 2 us
+guard, nominal 12 MHz ADC and nominal 18 MHz SysTick. Calibration generation
+remained 22. The standard image was restored and verified after the test.
+
+| Trial | Acquired and processed Hz, nominal ticks | Processed Hz, host clock | Mean per-key SD (ADC counts) | Mean peak-to-peak |
+| --- | ---: | ---: | ---: | ---: |
+| A1 | 10723.99 | 10809.08 | 3.2300 | 19.47 |
+| B | 10651.19 | 10736.70 | 3.2275 | 19.61 |
+| B2 | 10651.21 | 10736.76 | 3.2087 | 19.31 |
+| A2 | 10724.10 | 10810.84 | 3.2400 | 19.69 |
+
+The rates use page 1 counter differences over ten host seconds per trial.
+The reported device rate agreed with nominal SysTick timing. The observed
+tick deltas corresponded to 18.143 to 18.146 MHz against host monotonic
+time. The offset was present in both builds. Its cause was not isolated.
+
+Each subsequent raw capture collected 384 snapshots per key. The mean of
+the 36 per-key population standard deviations fell from 3.235 to 3.218
+counts, but bank 0 rose by 0.003 and bank 2 rose by 0.041 while bank 1
+fell by 0.094. An exploratory paired bootstrap across keys (10,000 draws,
+seed 7515) gave a central 95% interval of -0.058 to +0.025 counts for the
+change. Shared bank effects and the small number of boots limit inference.
+This is insufficient evidence to enable early selection in the standard build.
+
+No DMA, synchronization, trigger, timeout, sensor or ADC errors, restarts,
+settings pauses or additional queue losses were seen in the measurement
+windows. Counters were already nonzero by the first post-boot checks.
+Standard had 175 queue overflows and 176 dropped banks. Early had 173
+and 175. Both reached depth 8. The source of those early losses remains
+unresolved. These results cover idle scans and raw polling only.
+
+Local captures are build-oneshot/noise-A1.json and noise-A2.json, and
+build-oneshot-early/noise-B.json and noise-B2.json. Each includes the
+image SHA-256, raw values and three counter snapshots.
