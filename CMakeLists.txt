@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
-project(he36_reloaded VERSION 0.2.0 LANGUAGES C ASM)
+set(HE36_RELEASE_VERSION "0.2.0" CACHE STRING "Release number.version.iteration")
+project(he36_reloaded VERSION ${HE36_RELEASE_VERSION} LANGUAGES C ASM)
 
 if(NOT CMAKE_TOOLCHAIN_FILE)
     message(FATAL_ERROR
@@ -187,11 +188,12 @@ set(HE36_VERSION_STRING
     "${HE36_VERSION_MAJOR}.${HE36_VERSION_MINOR}.${HE36_VERSION_PATCH}")
 
 function(he36_hex_byte value out)
-    if(value LESS 16)
-        set(${out} "0${value}" PARENT_SCOPE)
-    else()
-        set(${out} "${value}" PARENT_SCOPE)
+    if(value GREATER 255)
+        message(FATAL_ERROR "Each release component must fit in one byte")
     endif()
+    math(EXPR byte "256 + ${value}" OUTPUT_FORMAT HEXADECIMAL)
+    string(SUBSTRING "${byte}" 3 2 digits)
+    set(${out} "${digits}" PARENT_SCOPE)
 endfunction()
 
 he36_hex_byte(${HE36_VERSION_MAJOR} _v_major)

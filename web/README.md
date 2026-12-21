@@ -23,7 +23,7 @@ Open [http://localhost:5173](http://localhost:5173) and select **Connect Keyboar
 Run the type checks and production build before sharing changes.
 
     bun run check
-    node --test tests/he36-profiles.test.mjs
+    node --test tests/*.test.mjs
     bun run build
 
 ## Set up a Quick Macro

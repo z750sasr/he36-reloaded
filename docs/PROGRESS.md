@@ -1,5 +1,14 @@
 # Progress
 
+## Unified HE36 releases
+
+Imported the configurator history and seven-profile working tree under
+`web/`. The [release command](../README.md#build-and-publish-firmware)
+builds the standard one-shot preset from pinned dependencies. The initial
+numbered rebuild matched the 94,032-byte tested application except for
+seven bytes of version and Git metadata. Reset stub, recovery and scanbench
+matched byte for byte. This comparison involved no device operations.
+
 ## One-shot playback and separate ADC experiment
 
 Both seven-profile candidates passed the Foundation simulator and 84 ELF

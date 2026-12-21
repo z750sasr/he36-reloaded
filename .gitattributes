@@ -1,0 +1,2 @@
+external/*.patch text eol=lf
+web/static/firmware/*.bin binary

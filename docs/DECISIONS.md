@@ -1748,3 +1748,13 @@ persistent owners. A profile switch or input fault still cancels all owners.
 The timer bitmap continues to run in ascending slot order. A byte for the step
 count shares the former two-byte tick field with the byte-sized tick count.
 This changes neither the saved profile format nor the size of each key state.
+
+## D-056 - Keep the driver and the numbered firmware release together
+
+The standard Windows build validates one Foundation application and places
+its numbered BIN and SHA-256 manifest in `web/static/firmware/`. Pages packages
+those exact files after the driver tests pass. The release number, version
+and iteration are independent of the USB protocol and stored profile format.
+Experimental builds stay local. The initial 1.0.0 listing preserved the tested
+one-shot binary with its original 0.2.0 metadata. Subsequent releases embed
+their published version and source Git ID.

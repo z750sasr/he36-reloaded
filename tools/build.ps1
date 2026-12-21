@@ -97,6 +97,7 @@ param(
     # control that tells "the firmware wedged" apart from "the supply sagged".
     [ValidateRange(0, 100)][int]$LedLevel = 100,
     [string]$BuildDir = "build",
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$ReleaseVersion = "0.2.0",
     [string]$LibhmkDir,
     [string]$TinyUsbDir,
     [string]$Python = "python"
@@ -135,7 +136,11 @@ try {
     }
 
     if ($Clean -and (Test-Path $BuildDir)) {
-        Remove-Item -Recurse -Force $BuildDir -ErrorAction Stop
+        if ((Test-Path -LiteralPath (Join-Path $BuildDir "releases")) -or
+            (Test-Path -LiteralPath (Join-Path $BuildDir "deps"))) {
+            throw "This directory contains releases or dependencies. Use -BuildDir build/local for a clean development build."
+        }
+        Remove-Item -Recurse -Force -LiteralPath $BuildDir -ErrorAction Stop
     }
 
     $diag = if ($DiagUart) { "ON" } else { "OFF" }
@@ -157,6 +162,7 @@ try {
         "-m", "cmake", "-S", ".", "-B", $BuildDir, "-G", "Ninja",
         "--toolchain=cmake/riscv-none-elf.cmake",
         "-DCMAKE_BUILD_TYPE=MinSizeRel",
+        "-DHE36_RELEASE_VERSION=$ReleaseVersion",
         "-DCMAKE_MAKE_PROGRAM=$ninja",
         "-DHE36_DIAG_UART=$diag",
         "-DHE36_CLOCK_USE_HSE=$hseArg",
@@ -204,7 +210,7 @@ try {
     Invoke-Native -Exe $ninja -What "build" -Arguments @("-C", $BuildDir)
 
     if (-not $SkipTests) {
-        $testOptions = @{ Python = $Python }
+        $testOptions = @{ Python = $Python; BuildDir = (Join-Path $BuildDir "host-tests") }
         if ($LibhmkDir) { $testOptions.LibhmkDir = $LibhmkDir }
         if ($TinyUsbDir) { $testOptions.TinyUsbDir = $TinyUsbDir }
         if ($Foundation) {
