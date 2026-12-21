@@ -118,6 +118,20 @@ class ReleaseStageTests(unittest.TestCase):
         self.assertEqual((self.firmware / "he36-1.0.9.bin").read_bytes(), self.data)
         self.assertFalse((self.firmware / "he36-1.0.10.bin").exists())
 
+    def test_locked_previous_binary_rolls_back_manifest(self):
+        self.prepare(self.data)
+        before = {p.name: p.read_bytes() for p in self.firmware.iterdir()}
+        unlink = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path.name == "he36-1.0.9.bin":
+                raise PermissionError("file in use")
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", locked), self.assertRaises(PermissionError):
+            release.stage(self.artifacts, self.firmware, "1.0.10")
+        self.assertEqual({p.name: p.read_bytes() for p in self.firmware.iterdir()}, before)
+
     def test_refuse_failed_or_mismatched_reports(self):
         for field, value in (("ok", False), ("checks", []), ("checks", [None]), ("checks", [{"ok": True}, {"ok": False}]),
                              ("sha256", "0" * 64), ("image_size", len(self.data) + 4),

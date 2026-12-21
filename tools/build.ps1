@@ -135,12 +135,19 @@ try {
         throw "ninja not found. Install it with 'pip install ninja' or put ninja on PATH."
     }
 
-    if ($Clean -and (Test-Path $BuildDir)) {
-        if ((Test-Path -LiteralPath (Join-Path $BuildDir "releases")) -or
-            (Test-Path -LiteralPath (Join-Path $BuildDir "deps"))) {
-            throw "This directory contains releases or dependencies. Use -BuildDir build/local for a clean development build."
+    if ($Clean -and (Test-Path -LiteralPath $BuildDir)) {
+        $cleanDir = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
+        $prefix = (Resolve-Path -LiteralPath $root).ProviderPath.TrimEnd('\') + '\'
+        if (-not $cleanDir.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+            $cleanDir.Substring($prefix.Length) -notmatch '^build(?:-[^\\]+|\\[^\\]+)?$' -or
+            $cleanDir.Substring($prefix.Length) -match '^build\\(releases|deps)$' -or
+            (Test-Path -LiteralPath (Join-Path $cleanDir 'releases')) -or
+            (Test-Path -LiteralPath (Join-Path $cleanDir 'deps')) -or
+            ((Get-Item -LiteralPath (Split-Path -Parent $cleanDir)).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ((Get-Item -LiteralPath $cleanDir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Use -BuildDir build/local or a build-* directory for a clean development build."
         }
-        Remove-Item -Recurse -Force -LiteralPath $BuildDir -ErrorAction Stop
+        Remove-Item -Recurse -Force -LiteralPath $cleanDir -ErrorAction Stop
     }
 
     $diag = if ($DiagUart) { "ON" } else { "OFF" }

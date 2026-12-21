@@ -94,6 +94,8 @@ def stage(artifacts, firmware, version):
     with tempfile.TemporaryDirectory(dir=firmware.parent) as tmp:
         pending = Path(tmp) / "latest.json"
         pending.write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8", newline="\n")
+        rollback = Path(tmp) / "previous.json"
+        rollback.write_bytes(manifest.read_bytes())
         with target.open("xb") as output:
             try:
                 output.write(raw)
@@ -103,7 +105,13 @@ def stage(artifacts, firmware, version):
                 output.close()
                 target.unlink(missing_ok=True)
                 raise
-        previous.unlink()
+        try:
+            previous.unlink()
+        except OSError:
+            # A browser or scanner on Windows may still hold the old BIN open.
+            os.replace(rollback, manifest)
+            target.unlink()
+            raise
     return release
 
 
