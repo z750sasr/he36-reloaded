@@ -27,6 +27,9 @@
 .PARAMETER AdcEarlyBankSelect
     Experimental IRQ-only bank switch before copying the previous samples.
 
+.PARAMETER AdcLongSettle
+    Apply an 8 us minimum in the early-bank application before the 2 us guard.
+
 .PARAMETER InterleavedAdcPolling
     Add bounded scan service points between existing libhmk main-loop tasks.
 
@@ -62,6 +65,7 @@ param(
     [switch]$AdcTimerTriggered,
     [switch]$AdcDmaIrqScan,
     [switch]$AdcEarlyBankSelect,
+    [switch]$AdcLongSettle,
     [switch]$PerKeyCalibration,
     [switch]$CalibrationFlashWrites,
     [switch]$KeyboardPriority,
@@ -179,6 +183,7 @@ try {
         "-DHE36_ADC_TIMER_TRIGGERED=$(if ($AdcTimerTriggered) { 'ON' } else { 'OFF' })",
         "-DHE36_ADC_DMA_IRQ_SCAN=$(if ($AdcDmaIrqScan) { 'ON' } else { 'OFF' })",
         "-DHE36_ADC_EARLY_BANK_SELECT=$(if ($AdcEarlyBankSelect) { 'ON' } else { 'OFF' })",
+        "-DHE36_ADC_LONG_SETTLE=$(if ($AdcLongSettle) { 'ON' } else { 'OFF' })",
         "-DHE36_PER_KEY_CALIBRATION=$(if ($PerKeyCalibration) { 'ON' } else { 'OFF' })",
         "-DHE36_CALIBRATION_FLASH_WRITES=$(if ($CalibrationFlashWrites) { 'ON' } else { 'OFF' })",
         "-DHE36_FOUNDATION=$(if ($Foundation) { 'ON' } else { 'OFF' })",

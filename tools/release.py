@@ -77,7 +77,7 @@ def checked_image(artifacts):
     return raw, sha
 
 
-def stage(artifacts, firmware, version):
+def stage(artifacts, firmware, version, *, early_bank_8us=False):
     raw, sha = checked_image(artifacts)
     manifest = firmware / "latest.json"
     current = read(manifest)
@@ -90,6 +90,8 @@ def stage(artifacts, firmware, version):
         raise ValueError("Current web release is inconsistent")
     target = firmware / f"he36-{version}.bin"
     release = dict(version=version, filename=target.name, size=len(raw), sha256=sha)
+    if early_bank_8us:
+        release["experimental"] = "early-bank-8us"
     # Readers can continue using the old file until the manifest changes.
     with tempfile.TemporaryDirectory(dir=firmware.parent) as tmp:
         pending = Path(tmp) / "latest.json"
@@ -144,7 +146,7 @@ def dependency(pin, patch=None):
     return dest
 
 
-def build(version):
+def build(version, *, early_bank_8us=False):
     numbers(version)
     pins = {p["name"]: p for p in read(ROOT / "deps.lock")["third_party"]}
     lib = dependency(pins["libhmk"], ROOT / "external/libhmk.patch")
@@ -152,9 +154,10 @@ def build(version):
     out = BUILD / version
     # A retry can reuse Ninja outputs. The build and host tests must still succeed.
     out.mkdir(parents=True, exist_ok=True)
+    extra = ["-AdcEarlyBankSelect", "-AdcLongSettle"] if early_bank_8us else []
     subprocess.run(["powershell.exe", "-NoProfile", "-File", "tools/build.ps1",
                     "-Python", sys.executable, "-BuildDir", str(out), "-ReleaseVersion", version,
-                    "-LibhmkDir", str(lib), "-TinyUsbDir", str(usb), *PRESET], cwd=ROOT, check=True)
+                    "-LibhmkDir", str(lib), "-TinyUsbDir", str(usb), *PRESET, *extra], cwd=ROOT, check=True)
     return out / "artifacts"
 
 
@@ -162,6 +165,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bump", choices=("number", "version", "iteration"), default="iteration")
     parser.add_argument("--publish", action="store_true", help="commit the bundle and push main to Pages")
+    parser.add_argument("--early-bank-8us", action="store_true",
+                        help="test early bank selection with at least 8 us settling plus the guard")
     args = parser.parse_args()
     BUILD.mkdir(parents=True, exist_ok=True)
     # The OS releases the lock even if the build is interrupted.
@@ -188,12 +193,12 @@ def run_release(args):
         head = git("rev-parse", "HEAD")
     version = next_version(read(WEB / "latest.json")["version"], args.bump)
     print("Building", version, flush=True)
-    artifacts = build(version)
+    artifacts = build(version, early_bank_8us=args.early_bank_8us)
     if args.publish:
         require_committed_inputs()
         if head != git("rev-parse", "HEAD"):
             raise ValueError("Source commit changed during build")
-    release = stage(artifacts, WEB, version)
+    release = stage(artifacts, WEB, version, early_bank_8us=args.early_bank_8us)
     print("Web driver ready:", release["filename"], release["sha256"])
     if args.publish:
         git("add", "-A", "--", "web/static/firmware")

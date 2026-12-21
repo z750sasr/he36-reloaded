@@ -522,6 +522,13 @@ int he36_sensor_init(uint8_t adc_sample_code, uint16_t settle_us)
         return -1;
     }
     s_settle_us = settle_us;
+#ifdef HE36_ADC_LONG_SETTLE
+    /* Apply the experiment only to acquisition. The requested tuning remains
+     * the calibration key. Report the effective delay through 0x9F. */
+    if (s_settle_us < 8u) {
+        s_settle_us = 8u;
+    }
+#endif
     s_active_sample_code = 0xFFu;
     s_active_settle_us = 0u;
     g_he36_scan.magic = HE36_SCAN_MAGIC;

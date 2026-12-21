@@ -16,6 +16,19 @@ void test_adc_timing(void)
     HE36_CHECK_EQ(plan.autoreload, 2017u);
     HE36_CHECK_EQ(plan.compare, 2016u);
 
+    /* A 5 -> 8 us minimum adds 432 TIM4 ticks on top of the same guard.
+     * These are ideal sequence ceilings, excluding IRQ and rearm overhead. */
+    HE36_CHECK_EQ(he36_adc_timer_plan_make(1u, 5u, 12000000u,
+                                           144000000u, &plan), 0);
+    HE36_CHECK_EQ(plan.delay_ticks, 1008u);
+    HE36_CHECK_EQ(plan.trigger_hz, 37037u);
+    HE36_CHECK_EQ(he36_adc_timer_plan_make(1u, 8u, 12000000u,
+                                           144000000u, &plan), 0);
+    HE36_CHECK_EQ(plan.prescaler, 0u);
+    HE36_CHECK_EQ(plan.compare, 1440u);
+    HE36_CHECK_EQ(plan.autoreload, 1441u);
+    HE36_CHECK_EQ(plan.trigger_hz, 33333u);
+
     /* Switching early must never trade the 2 us guard for throughput.
      * Cover every supported setting, including the prescaler transition. */
     for (unsigned settle = 1; settle <= 500u; ++settle) {

@@ -18,6 +18,7 @@
   import {
     capacity,
     downloadFirmware,
+    firmwareLabel,
     latestFirmware,
     validateImage,
     validateImageSize,
@@ -448,7 +449,9 @@
                 >
                 <span
                   class="mt-0.5 block text-sm leading-snug text-muted-foreground"
-                  >Latest build · {release.size.toLocaleString("en-US")} bytes · SHA-256
+                  >{firmwareLabel(release)} · {release.size.toLocaleString(
+                    "en-US",
+                  )} bytes · SHA-256
                   {release.sha256.slice(0, 8)}</span
                 >
               </span>

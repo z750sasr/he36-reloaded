@@ -174,7 +174,7 @@ void he36_sensor_rezero(void);
 int he36_sensor_baseline_valid(void);
 
 /* Diagnostic builds may bypass filtering/baseline work; active tuning reports
- * the values passed to the successful he36_sensor_init() call. */
+ * the effective settings after any application settling floor, before the guard. */
 int he36_sensor_processing_available(void);
 uint8_t he36_sensor_active_sample_code(void);
 uint16_t he36_sensor_active_settle_us(void);

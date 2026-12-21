@@ -7,9 +7,16 @@ const manifest = z.object({
   filename: z.string(),
   size: z.number().int(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  experimental: z.literal("early-bank-8us").optional(),
 })
 
 export type BundledFirmware = z.infer<typeof manifest>
+
+export function firmwareLabel(release: BundledFirmware) {
+  return release.experimental === "early-bank-8us"
+    ? "Experimental · early bank · 8 µs minimum"
+    : "Latest build"
+}
 
 export async function latestFirmware(base: string, request = fetch) {
   const response = await request(base + "/firmware/latest.json", {

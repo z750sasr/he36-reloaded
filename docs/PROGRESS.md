@@ -1,5 +1,13 @@
 # Progress
 
+## 1.0.2 - Early-bank settling trial
+
+Retain one-shot macros and seven profiles. For the reported G double inputs,
+test a longer settling interval on all three banks without changing thresholds,
+Rapid Trigger, sample code, or stored tuning. Host coverage includes the
+standard, early and longer early IRQ modes, invalid requests, restart and
+settings pause. Physical G behavior, scan rate and ADC noise remain unverified.
+
 ## Unified HE36 releases
 
 Imported the configurator history and seven-profile working tree under

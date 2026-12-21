@@ -1758,3 +1758,13 @@ and iteration are independent of the USB protocol and stored profile format.
 Experimental builds stay local. The initial 1.0.0 listing preserved the tested
 one-shot binary with its original 0.2.0 metadata. Subsequent releases embed
 their published version and source Git ID.
+
+## D-057 - Make the longer early-bank trial opt-in
+
+`python tools/release.py --early-bank-8us` selects both early bank switching
+and an 8 us acquisition floor. An explicit `--publish` also publishes this
+trial with an experimental label. Standard builds keep both options off.
+Apply the floor after validation in the sensor driver so longer requests are
+respected. Keep the calibration signature tied to requested tuning so the
+trial can use existing calibration. Adaptive calibration remains enabled.
+Updates saved during testing can also be read after rollback.

@@ -120,10 +120,11 @@ try {
     & $timerSensorPollExe
     if ($LASTEXITCODE -ne 0) { throw "timer-triggered sensor poll tests failed" }
 
-    foreach ($selection in "irq", "irq_early") {
+    foreach ($selection in "irq", "irq_early", "irq_early_long") {
         $irqSensorPollExe = Join-Path $BuildDir "he36_sensor_poll_${selection}_tests.exe"
         $earlyFlags = @()
-        if ($selection -eq "irq_early") { $earlyFlags += "-DHE36_ADC_EARLY_BANK_SELECT=1" }
+        if ($selection -ne "irq") { $earlyFlags += "-DHE36_ADC_EARLY_BANK_SELECT=1" }
+        if ($selection -eq "irq_early_long") { $earlyFlags += "-DHE36_ADC_LONG_SETTLE=1" }
         & $Python -m ziglang cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wundef -Wshadow `
             -DHE36_FAST_SCAN=1 -DHE36_SCAN_DIAGNOSTICS=1 -DHE36_RGB_EFFECTS=1 `
             -DHE36_ADC_TIMER_TRIGGERED=1 -DHE36_ADC_DMA_IRQ_SCAN=1 @earlyFlags `

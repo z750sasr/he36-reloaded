@@ -27,6 +27,7 @@ static int s_timer_results[8];
 static unsigned s_timer_result_count;
 static unsigned s_timer_result_index;
 static unsigned s_adc_start_calls;
+static uint16_t s_adc_settle_us;
 static int s_adc_start_result;
 static int s_copy_results[4];
 static unsigned s_copy_count;
@@ -78,7 +79,7 @@ int he36_adc_init(const uint8_t *channels, unsigned count,
                   uint16_t settle_us)
 {
     (void)channels; (void)count; (void)buffer; (void)sample_code;
-    (void)settle_us;
+    s_adc_settle_us = settle_us;
     return 0;
 }
 int he36_adc_start(void)
@@ -216,7 +217,7 @@ uint16_t he36_adc_calibration(void) { return 0u; }
 int he36_adc_channel_pin(uint8_t channel, char *port, uint8_t *pin)
 { (void)channel; (void)port; (void)pin; return 1; }
 
-static void setup(void)
+static void setup_settle(uint16_t requested_us)
 {
     memset(g_test_gpio, 0, sizeof(g_test_gpio));
     s_fake_time = 0u;
@@ -244,7 +245,13 @@ static void setup(void)
     s_trigger_result = 0;
     s_rearm_result = 0;
     s_last_failure_reason = HE36_ADC_FAIL_NONE;
-    (void)he36_sensor_init(1u, 5u);
+    s_adc_settle_us = 0u;
+    HE36_CHECK_EQ(he36_sensor_init(1u, requested_us), 0);
+}
+
+static void setup(void)
+{
+    setup_settle(5u);
 }
 
 #ifndef HE36_ADC_TIMER_TRIGGERED
@@ -310,6 +317,43 @@ static void irq_sample(int result, uint16_t first_sample)
     s_copy_value = first_sample;
     he36_sensor_dma_irq();
 }
+
+static void test_effective_settle(void)
+{
+    const uint16_t requests[] = { 1u, 5u, 7u, 8u, 9u, 12u, 500u };
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        uint16_t expected = requests[i];
+#ifdef HE36_ADC_LONG_SETTLE
+        if (expected < 8u) expected = 8u;
+#endif
+        setup_settle(requests[i]);
+        HE36_CHECK_EQ(s_adc_settle_us, expected);
+        HE36_CHECK_EQ(he36_sensor_active_settle_us(), expected);
+        HE36_CHECK_EQ(he36_sensor_active_sample_code(), 1u);
+
+        he36_sensor_pause();
+        HE36_CHECK_EQ(s_irq_enabled, 0);
+        he36_sensor_resume();
+        HE36_CHECK_EQ(s_adc_start_calls, 2u);
+        HE36_CHECK_EQ(he36_sensor_active_settle_us(), expected);
+        irq_sample(-1, 3900u);
+        HE36_CHECK_EQ(he36_sensor_poll(), 0);
+        HE36_CHECK_EQ(s_adc_start_calls, 3u);
+        HE36_CHECK_EQ(s_adc_settle_us, expected);
+        HE36_CHECK_EQ(he36_sensor_active_settle_us(), expected);
+        irq_sample(1, 2300u);
+        HE36_CHECK_EQ(he36_sensor_poll(), 1);
+        HE36_CHECK_EQ(he36_sensor_last_bank(), 0u);
+        HE36_CHECK_EQ(g_he36_scan.raw[0], 2300u);
+    }
+
+    /* Reject invalid saved values before applying any experimental floor. */
+    setup();
+    HE36_CHECK_EQ(he36_sensor_init(1u, 0u), -1);
+    HE36_CHECK_EQ(he36_sensor_init(1u, 501u), -1);
+    HE36_CHECK_EQ(he36_sensor_init(8u, 5u), -1);
+    HE36_CHECK_EQ(s_adc_start_calls, 1u);
+}
 #endif
 
 #ifdef HE36_ADC_EARLY_BANK_SELECT
@@ -365,6 +409,9 @@ static void test_early_switch_faults(void)
 
 void test_sensor_poll(void)
 {
+#ifdef HE36_ADC_DMA_IRQ_SCAN
+    test_effective_settle();
+#endif
 #ifdef HE36_ADC_EARLY_BANK_SELECT
     test_early_switch_faults();
 #endif

@@ -200,7 +200,7 @@ test("older keymaps remain importable but corrupt fields cannot disappear silent
   )
 })
 
-const { latestFirmware, downloadFirmware, validateImage } =
+const { latestFirmware, downloadFirmware, firmwareLabel, validateImage } =
   await server.ssrLoadModule("/src/routes/recovery/firmware.ts")
 const manifest = JSON.parse(readFileSync("static/firmware/latest.json", "utf8"))
 const fetchRelease = async (url, options) => {
@@ -230,8 +230,26 @@ test("recovery checks for new releases at the Pages base and local root", async 
   )
 })
 
+test("recovery distinguishes early-bank trials from standard releases", async () => {
+  const standard = { ...manifest }
+  delete standard.experimental
+  const trial = { ...standard, experimental: "early-bank-8us" }
+  for (const release of [standard, trial]) {
+    const loaded = await latestFirmware("", async () => Response.json(release))
+    assert.deepEqual(loaded, release)
+    assert.equal(
+      firmwareLabel(loaded),
+      release === trial
+        ? "Experimental · early bank · 8 µs minimum"
+        : "Latest build",
+    )
+  }
+})
+
 test("recovery rejects invalid release metadata, missing downloads and corrupted images", async () => {
   for (const invalid of [
+    { experimental: "unknown" },
+    { experimental: true },
     { version: "beta" },
     { filename: "../local.bin" },
     { filename: "he36-999.0.0.bin" },

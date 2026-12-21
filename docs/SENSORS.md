@@ -306,3 +306,20 @@ unresolved. These results cover idle scans and raw polling only.
 Local captures are build-oneshot/noise-A1.json and noise-A2.json, and
 build-oneshot-early/noise-B.json and noise-B2.json. Each includes the
 image SHA-256, raw values and three counter snapshots.
+
+### 1.0.2 longer settling trial
+
+Verified in source and host tests. With `-AdcEarlyBankSelect -AdcLongSettle`,
+the application takes the greater of 8 us and the validated request. For a
+saved 5 us (0x9E), 0x9F reports 8 us. The normal 2 us guard brings the
+programmed wait after arming to 10 us. At 144 MHz, expect TIM4 PSC 0,
+ATRLR 1441 and CH4CVR 1440. The bank also settles during copying and rearm.
+The ADC rank sampling window is unchanged.
+
+Estimate only. At sample code 1, adding 3 us per bank to the previous early
+trial gives approximately 9,720 matrices/s. Longer requests or slower ADC
+sampling can reduce throughput further. The cause of the reported G repeats
+is unknown. In the four idle captures above, G (index 18, bank 1, ADC6)
+had population SDs of 3.258, 3.037, 3.373 and 3.175 counts in trial order.
+These measurements do not establish a supply routing issue or reproduce a
+keypress. Compare G on the same profile with unchanged actuation settings.

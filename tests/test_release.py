@@ -118,6 +118,14 @@ class ReleaseStageTests(unittest.TestCase):
         self.assertEqual((self.firmware / "he36-1.0.9.bin").read_bytes(), self.data)
         self.assertFalse((self.firmware / "he36-1.0.10.bin").exists())
 
+    def test_experimental_label_only_applies_to_selected_build(self):
+        self.prepare(self.data)
+        release.stage(self.artifacts, self.firmware, "1.0.10", early_bank_8us=True)
+        path = self.firmware / "latest.json"
+        self.assertEqual(release.read(path)["experimental"], "early-bank-8us")
+        release.stage(self.artifacts, self.firmware, "1.0.11")
+        self.assertNotIn("experimental", release.read(path))
+
     def test_locked_previous_binary_rolls_back_manifest(self):
         self.prepare(self.data)
         before = {p.name: p.read_bytes() for p in self.firmware.iterdir()}
