@@ -783,3 +783,33 @@ their down state before the transition queue sees the release. Unqueued
 outputs stay down through the launch pass. Consecutive taps advance on
 separate passes. Existing queue expiry, resync and profile barriers still
 apply. The host tests cover busy-endpoint ordering within the queue lifetime.
+
+## Bedside lamp
+
+In **Lighting → Lighting settings**, enable **Bedside lamp**, set the inactivity
+timeout in seconds, select the zones to turn off, apply and save to keyboard.
+Zero disables timeout. To use the timer for the lightbar as well, select
+**Turn off keyboard LEDs and lightbar**. The timer runs from the last physical
+activity, not from PC shutdown. A physical key can relight the board and may
+also wake a sleeping host if it authorized USB wake. Power must remain present.
+
+On firmware supporting this option, lighting command 0xA9 sets bit 0x20
+in response byte 10 and reports the preference in byte 14. Operation 3
+extends operation 2 with a 0/1 byte at request offset 12. Legacy operations
+preserve the preference. The timeout and Caps color fields keep their offsets.
+
+While enabled, silence with a healthy USB clock leaves the device attached
+and polling. The cold recovery pauses and reboots would interrupt animation
+and reset the inactivity timer. Clock failure and traffic without successful
+configuration retain their recovery paths. A silent link can also be a
+failed host. Disable lamp mode to restore normal silent-link recovery.
+Standby LED current has not been measured. This option assumes an adequate
+5 V supply and can exceed a sleeping USB port's current budget.
+
+The normal off command sends black without removing LED power. The bar now
+repeats the black frame once after 20 ms if still gated. A successful DMA
+transfer alone does not establish what the LEDs latched. For a controlled
+check, compare a complete timeout while the PC is on with shutdown on standby
+power, then with a separate powered supply. A persistent glow after confirmed
+black data would warrant checking PB5 and the strip rail. The power switch
+polarity and the source of the reported faint blue light remain unverified.

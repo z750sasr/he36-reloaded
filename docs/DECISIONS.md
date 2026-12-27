@@ -1768,3 +1768,16 @@ Apply the floor after validation in the sensor driver so longer requests are
 respected. Keep the calibration signature tied to requested tuning so the
 trial can use existing calibration. Adaptive calibration remains enabled.
 Updates saved during testing can also be read after rollback.
+
+## D-058 - Allow a saved bedside lamp on standby power
+
+The LED driver already starts before USB enumeration. Keep that sequence
+and opt in through the existing lighting settings. An unconfigured USB port
+does not establish how much current is available. Default to the original
+USB-controlled behavior. Lamp mode also applies during selective suspend.
+Use a supply that supports the configured lighting load.
+
+Use the reserved lighting policy byte for the preference. Old records read
+as off. Before downgrading to 1.0.2, turn off Bedside lamp and save. That
+reader restores the default lighting policy in RAM if the byte is nonzero.
+The journal layout, keymaps and calibration format are unchanged.

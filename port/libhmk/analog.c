@@ -524,6 +524,9 @@ void analog_task(void)
         }
     }
 
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+    he36_usb_session_set_lamp(he36_lighting_lamp_enabled());
+#endif
     he36_usb_service();
 #ifdef HE36_RGB_EFFECTS
     if (!s_sensor_failed) {
@@ -545,6 +548,14 @@ void analog_task(void)
         last_feed_ms = now;
     }
     he36_mailbox_publish(now);
+    /* Leave the idle deadline and per-zone masks to the lighting task. */
+    const bool usb_active = tud_mounted() && !tud_suspended();
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
+    he36_led_set_power(he36_lighting_update_power(
+        usb_active && !he36_usb_session_lamp_silent()));
+#else
+    he36_led_set_power(usb_active);
+#endif
 #ifndef HE36_DIAGNOSTIC_SKIP_RGB_RENDER
     he36_led_config_task_at(eeconfig->current_profile, layout_get_current_layer(), now);
 #endif
@@ -573,7 +584,6 @@ void analog_task(void)
         he36_led_show(); /* unchanged idle keys / solid-red bar, queued only */
     }
 #endif
-    he36_led_set_power(tud_mounted() && !tud_suspended());
     he36_led_poll();
 
 #ifndef HE36_RGB_EFFECTS

@@ -300,6 +300,8 @@ static void fixture(void)
     rcc.CFGR0 = HE36_RCC_CFGR0_SWS_PLL | HE36_RCC_CFGR0_PPRE1_DIV2;
     he36_led_init();
     s_power = 1u;
+    s_state[HE36_LED_BAR].pending = 0u; /* Other tests start after the boot request. */
+    s_allowed_zones = (1u << HE36_LED_KEYS) | (1u << HE36_LED_BAR);
     s_next_zone = 0u;
     s_cap_step[HE36_LED_KEYS] = 0u;
     s_caps_indicator = false;
@@ -492,6 +494,68 @@ static void channel_isolation(void)
     assert(he36_led_clock_change_safe());
 }
 
+static void expect_black_bar(void)
+{
+    for (unsigned i = 0u; i < 16u && s_state[HE36_LED_BAR].phase != LED_DMA; ++i)
+        poll(0);
+    assert(s_state[HE36_LED_BAR].phase == LED_DMA);
+    for (unsigned i = 0; i < 5u * 24u; ++i)
+        assert(s_bar_dma[i] == HE36_LED_ZERO_TICKS);
+    assert(s_bar_dma[120] == 0u && s_bar_dma[121] == 0u);
+    poll(BAR_TC);
+}
+
+static void black_bar_repeat(void)
+{
+    now = UINT32_MAX - 5000u;
+    fixture();
+    he36_led_init(); /* Cold start with no host and no explicit show request. */
+    expect_black_bar();
+    const uint32_t due = now + BAR_CLEAR_REPEAT_US;
+    poll_at(due - 1u, 0);
+    assert(s_state[HE36_LED_BAR].phase == LED_IDLE);
+    poll_at(due, 0);
+    assert(s_state[HE36_LED_BAR].phase == LED_ENCODING);
+    expect_black_bar();
+    assert(g_he36_rgb_frames[HE36_LED_BAR].completed == 2u);
+    he36_led_show_bar();
+    polls(10);
+    const unsigned reads = clock_reads;
+    poll_at(now + 1000000u, 0);
+    assert(clock_reads == reads && g_he36_rgb_frames[HE36_LED_BAR].started == 2u);
+
+    fixture();
+    start_zone(HE36_LED_BAR);
+    uint8_t active[sizeof(s_bar_dma)];
+    memcpy(active, s_bar_dma, sizeof(active));
+    he36_led_set_zone_allowed(HE36_LED_BAR, false); /* Timeout during DMA. */
+    poll(0);
+    assert(!memcmp(active, s_bar_dma, sizeof(active)));
+    poll(BAR_TC);
+    expect_black_bar();
+    poll_at(now + BAR_CLEAR_REPEAT_US, 0);
+    expect_black_bar();
+    assert(g_he36_rgb_frames[HE36_LED_BAR].completed == 3u);
+    assert(!g_he36_rgb_frames[HE36_LED_KEYS].started);
+
+    he36_led_set_zone_allowed(HE36_LED_BAR, true);
+    start_zone(HE36_LED_BAR);
+    assert(!memcmp(active, s_bar_dma, sizeof(active)));
+    poll(BAR_TC);
+    he36_led_set_zone_allowed(HE36_LED_BAR, false);
+    expect_black_bar();
+    he36_led_set_zone_allowed(HE36_LED_BAR, true); /* Wake cancels the repeat. */
+    polls(13);
+    assert(s_state[HE36_LED_BAR].phase == LED_DMA);
+    assert(!memcmp(active, s_bar_dma, sizeof(active)));
+    poll(BAR_TC);
+    poll_at(now + BAR_CLEAR_REPEAT_US, 0);
+    polls(20);
+    assert(s_state[HE36_LED_BAR].phase == LED_IDLE);
+    assert(g_he36_rgb_frames[HE36_LED_BAR].started == 6u);
+    assert(g_he36_rgb_frames[HE36_LED_BAR].errors == 0u);
+}
+
 static void suspend_and_resume(void)
 {
     fixture();
@@ -523,6 +587,7 @@ int main(void)
 {
     fixture();
     test_brightness();
+    black_bar_repeat();
     idle_poll();
     frozen_waveforms();
     deadlines();

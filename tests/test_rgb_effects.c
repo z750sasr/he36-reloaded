@@ -925,6 +925,90 @@ static void boot_settings(void)
     he36_led_config_init(eeconfig->current_profile);
 }
 
+static void test_lamp_policy(void)
+{
+    memset(s_settings_flash, 0xff, sizeof(s_settings_flash));
+    s_host_led_valid = false;
+    boot_settings();
+    uint8_t query[64] = {HE36_COMMAND_LIGHTING_POLICY, 0, 1};
+    uint8_t reply[64];
+    assert(he36_led_config_process(query, reply) && reply[1] == 0u);
+    assert((reply[10] & 0x20u) && !reply[14] && !he36_lighting_lamp_enabled());
+    assert(!he36_lighting_update_power(false));
+    assert(he36_lighting_update_power(true));
+
+    /* Opt in, request both zones to sleep after one second and save. */
+    uint8_t set[64] = {HE36_COMMAND_LIGHTING_POLICY, 3, 1, 1, 1, 1,
+                       0, 0, 0, 4, 5, 6, 1};
+    assert(he36_led_config_process(set, reply) && reply[1] == 0u);
+    assert(reply[14] == 1u && he36_lighting_lamp_enabled());
+    save(HE36_SETTINGS_SAVED);
+    s_now = UINT32_MAX - 499u;
+    boot_settings();
+    assert(he36_led_config_process(query, reply) && reply[1] == 0u);
+    assert(reply[14] == 1u && he36_lighting_lamp_enabled());
+    assert(reply[3] == 1u && reply[4] == 1u && reply[5] == 1u);
+    assert(reply[11] == 4u && reply[12] == 5u && reply[13] == 6u);
+
+    /* A bad lamp byte must reject the entire policy, including Caps color. */
+    set[3] = set[4] = set[5] = 0u;
+    set[9] = 21u;
+    set[12] = 2u;
+    assert(he36_led_config_process(set, reply) && reply[1] != 0u);
+    assert(he36_led_config_process(query, reply) && reply[1] == 0u);
+    assert(reply[3] == 1u && reply[4] == 1u && reply[5] == 1u);
+    assert(reply[11] == 4u && reply[14] == 1u && he36_lighting_lamp_enabled());
+    assert(he36_settings_journal_begin() == HE36_SETTINGS_SAVED);
+
+    /* A cached Caps report survives suspend but does not overlay the lamp.
+     * Changing the USB power state must not restart the idle deadline. */
+    s_host_led_valid = true;
+    s_host_leds = 2u;
+    assert(he36_lighting_update_power(true));
+    he36_led_config_task(0, 0);
+    assert(s_caps_indicator);
+    s_now += 999u;
+    assert(he36_lighting_update_power(false));
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_zone_allowed[1] && !s_caps_indicator);
+    assert(he36_lighting_update_power(true));
+    he36_led_config_task(0, 0);
+    assert(s_caps_indicator);
+    assert(he36_lighting_update_power(false));
+    s_host_led_valid = false;
+    s_host_leds = 0u;
+    ++s_now;
+    he36_led_config_task(0, 0);
+    assert(!s_zone_allowed[0] && !s_zone_allowed[1] && he36_lighting_lamp_enabled());
+    he36_lighting_physical_edge(18u, true, HE36_LIGHTING_MOTION_ON);
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_zone_allowed[1]);
+    he36_lighting_physical_edge(18u, false, HE36_LIGHTING_MOTION_OFF);
+    he36_led_config_task(0, 0);
+    s_now += 1000u;
+    he36_led_config_task(0, 0);
+    assert(!s_zone_allowed[0] && !s_zone_allowed[1]);
+
+    /* Legacy writers lack a lamp field. A zero timeout keeps both zones on. */
+    set[12] = 0u;
+    for (set[1] = 1u; set[1] <= 2u; ++set[1]) {
+        assert(he36_led_config_process(set, reply) && reply[1] == 0u);
+        assert(reply[14] == 1u && he36_lighting_lamp_enabled());
+    }
+    he36_led_config_task(0, 0);
+    s_now += 86400000u;
+    he36_led_config_task(0, 0);
+    assert(s_zone_allowed[0] && s_zone_allowed[1]);
+    save(HE36_SETTINGS_SAVED);
+    /* Changing the lamp byte alone must mark the journal dirty. */
+    set[1] = 3u;
+    assert(he36_led_config_process(set, reply) && reply[1] == 0u);
+    assert(!reply[14] && !he36_lighting_lamp_enabled());
+    save(HE36_SETTINGS_SAVED);
+    boot_settings();
+    assert(!he36_lighting_lamp_enabled());
+}
+
 static void test_lighting_persistence(void)
 {
     memset(s_settings_flash, 0xff, sizeof(s_settings_flash));
@@ -986,6 +1070,7 @@ static void test_lighting_persistence(void)
     boot_settings();
     assert(he36_led_config_process(request, response) && response[1] == 0u);
     assert(response[3] == 1u && response[4] == 1u && response[5] == 120u);
+    assert(!response[14] && !he36_lighting_lamp_enabled());
     assert((response[10] & 0x10u) && response[11] == 32u &&
            response[12] == 32u && response[13] == 32u);
     assert(he36_settings_journal_begin() == HE36_SETTINGS_SAVED);
@@ -1099,6 +1184,7 @@ int main(void)
 #endif
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 5
     test_lighting_persistence();
+    test_lamp_policy();
 #endif
 #ifdef HE36_CALIBRATION_FLASH_WRITES
     test_flash_gate();

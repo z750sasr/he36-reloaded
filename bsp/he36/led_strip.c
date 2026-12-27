@@ -73,6 +73,11 @@ static bool s_caps_indicator;
 static he36_led_rgb_t s_caps_color;
 #if HE36_COMPAT_STAGE >= 4
 static uint8_t s_allowed_zones = (1u << HE36_LED_KEYS) | (1u << HE36_LED_BAR);
+/* A completed DMA does not acknowledge what the powered strip latched.
+ * Repeat a gated black frame once, after a separate low interval. */
+enum { BAR_ACTIVE, BAR_CLEARING, BAR_CLEAR_WAIT, BAR_CLEAR_DONE };
+enum { BAR_CLEAR_REPEAT_US = 20000u };
+static uint8_t s_bar_clear;
 #endif
 
 static void request_output_change(unsigned zone)
@@ -215,6 +220,10 @@ void he36_led_init(void)
     uint32_t const now = he36_micros32();
     s_state[HE36_LED_KEYS] = (led_state_t){.low_since = now, .phase = LED_IDLE};
     s_state[HE36_LED_BAR] = (led_state_t){.low_since = now, .phase = LED_LATCH};
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
+    s_bar_clear = BAR_ACTIVE;
+    s_state[HE36_LED_BAR].pending = 1u; /* No host or gate transition required. */
+#endif
     s_ready = 1u;
 }
 
@@ -318,6 +327,17 @@ static void begin_encoding(unsigned z, uint32_t now)
     he36_led_rgb_t overlay_color = {0};
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
     allowed = he36_led_zone_allowed(z);
+#if HE36_COMPAT_STAGE >= 4
+    if (z == HE36_LED_BAR) {
+        if (allowed) {
+            s_bar_clear = BAR_ACTIVE;
+        } else if (s_bar_clear == BAR_ACTIVE) {
+            /* Force a real clear even if the last scene ended on black. */
+            s_bar_clear = BAR_CLEARING;
+            s->valid = 0u;
+        }
+    }
+#endif
     if (z == HE36_LED_KEYS && s_caps_indicator) {
         overlay_index = HE36_CAPS_LED_CHAIN_INDEX;
         overlay_color = s_caps_color;
@@ -369,6 +389,10 @@ static void note_error(unsigned z)
 static void note_complete(unsigned z, uint32_t now)
 {
     led_state_t *s = &s_state[z];
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
+    if (z == HE36_LED_BAR && s_bar_clear == BAR_CLEARING)
+        s_bar_clear = BAR_CLEAR_WAIT;
+#endif
     volatile he36_rgb_frame_stats_t *stats = &g_he36_rgb_frames[z];
     s->valid = 1u;
 #ifdef HE36_RGB_TRANSPORT_RECOVERY
@@ -585,6 +609,9 @@ void he36_led_poll(void)
     if (s_state[HE36_LED_KEYS].phase == LED_IDLE &&
         !s_state[HE36_LED_KEYS].pending &&
         s_state[HE36_LED_BAR].phase == LED_IDLE &&
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
+        s_bar_clear != BAR_CLEAR_WAIT &&
+#endif
         !s_state[HE36_LED_BAR].pending)
         return;
     uint32_t const now = he36_micros32();
@@ -650,6 +677,15 @@ void he36_led_poll(void)
             (int32_t)(now - s->low_since) >= (int32_t)HE36_LED_RESET_US) {
             s->phase = LED_IDLE;
         }
+#if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 4
+        if (z == HE36_LED_BAR && s->phase == LED_IDLE && s_bar_clear == BAR_CLEAR_WAIT &&
+            now - s->low_since >= BAR_CLEAR_REPEAT_US) {
+            /* Use normal encoding so a wake request always takes precedence. */
+            s_bar_clear = BAR_CLEAR_DONE;
+            s->valid = 0u;
+            s->pending = 1u;
+        }
+#endif
         if (s->phase == LED_IDLE && s->pending) {
 #ifdef HE36_RGB_SMOOTH_30FPS
             begin_encoding(z, now);

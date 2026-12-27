@@ -1,5 +1,13 @@
 # Progress
 
+## 1.0.3 - Local bedside lamp candidate
+
+Based on the 1.0.2 early-bank build. The saved lamp option keeps effects
+available on 5 V alone. The existing inactivity policy controls which
+zones go dark. The lightbar repeats its black frame once after 20 ms.
+The reported blue glow, current draw, physical timing and late USB
+connection still require hardware checks. See [USB notes](USB.md#bedside-lamp).
+
 ## 1.0.2 - Early-bank settling trial
 
 Retain one-shot macros and seven profiles. For the reported G double inputs,

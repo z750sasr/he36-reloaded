@@ -41,7 +41,7 @@ typedef struct {
     uint8_t version;
     uint8_t flags;
     uint8_t zone;
-    uint8_t reserved;
+    uint8_t lamp; /* Formerly reserved and zero. Explicit opt-in only. */
     uint8_t seconds_le[4];
 } lighting_policy_t;
 #endif
@@ -285,7 +285,9 @@ enum {
     LIGHTING_VERSION = 1u,
     LIGHTING_APPLY = 1u,
     LIGHTING_APPLY_COLOR = 2u,
+    LIGHTING_APPLY_LAMP = 3u,
     LIGHTING_COLOR_AVAILABLE = 0x10u,
+    LIGHTING_LAMP_AVAILABLE = 0x20u,
     LIGHTING_COLOR_VERSION = 1u,
     LIGHTING_CAPS_ENABLED = 1u,
     LIGHTING_KEYS_ONLY = 0u,
@@ -294,7 +296,21 @@ enum {
 };
 #if HE36_COMPAT_STAGE >= 5
 #define s_lighting (s_palette.lighting_policy)
-#define LIGHTING_MAX_OPERATION LIGHTING_APPLY_COLOR
+#define LIGHTING_MAX_OPERATION LIGHTING_APPLY_LAMP
+static bool s_lamp_only;
+
+bool he36_lighting_lamp_enabled(void)
+{
+    return s_initialized && s_lighting.lamp == 1u;
+}
+
+bool he36_lighting_update_power(bool usb_active)
+{
+    /* The HID layer retains the last Caps report for resume. It should
+     * not overwrite an effect while only the lamp is active. */
+    s_lamp_only = !usb_active && he36_lighting_lamp_enabled();
+    return usb_active || s_lamp_only;
+}
 
 static bool caps_color_valid(he36_led_rgb_t color)
 {
@@ -973,7 +989,8 @@ void he36_led_config_init(uint8_t initial_profile)
 #if HE36_COMPAT_STAGE >= 4
 #if HE36_COMPAT_STAGE >= 5
     const uint32_t seconds = lighting_seconds(s_lighting.seconds_le);
-    if (s_lighting.version != LIGHTING_VERSION || s_lighting.reserved != 0u ||
+    s_lamp_only = false;
+    if (s_lighting.version != LIGHTING_VERSION || s_lighting.lamp > 1u ||
         (s_lighting.flags & ~LIGHTING_CAPS_ENABLED) ||
         s_lighting.zone > LIGHTING_BOTH_ZONES || seconds > LIGHTING_TIMEOUT_MAX)
         s_lighting = (lighting_policy_t){.version = LIGHTING_VERSION};
@@ -1090,6 +1107,9 @@ void he36_led_config_task_at(uint8_t profile, uint8_t layer, uint32_t now)
 #if defined(HE36_COMPAT_STAGE) && HE36_COMPAT_STAGE >= 3
     uint8_t leds;
     update_caps((s_lighting.flags & LIGHTING_CAPS_ENABLED) &&
+#if HE36_COMPAT_STAGE >= 5
+        !s_lamp_only &&
+#endif
         he36_led_zone_allowed(HE36_LED_KEYS) && s_mode[RGB_KEYS] != HE36_RGB_OFF &&
         hid_keyboard_host_leds(&leds) && (leds & 2u));
 #endif
@@ -1352,7 +1372,8 @@ int he36_led_config_process(const uint8_t request[HE36_LED_REPORT_SIZE],
             if ((request[3] & ~LIGHTING_CAPS_ENABLED) ||
                 request[4] > LIGHTING_BOTH_ZONES ||
 #if HE36_COMPAT_STAGE >= 5
-                (operation == LIGHTING_APPLY_COLOR && !caps_color_valid(color)) ||
+                (operation >= LIGHTING_APPLY_COLOR && !caps_color_valid(color)) ||
+                (operation == LIGHTING_APPLY_LAMP && request[12] > 1u) ||
 #endif
 #if HE36_COMPAT_STAGE >= 4
                 seconds > LIGHTING_TIMEOUT_MAX
@@ -1374,13 +1395,21 @@ int he36_led_config_process(const uint8_t request[HE36_LED_REPORT_SIZE],
 #endif
                 }
 #if HE36_COMPAT_STAGE >= 5
-                const bool color_changed = operation == LIGHTING_APPLY_COLOR &&
+                /* Older clients can still edit the timeout or Caps color without
+                 * touching the independently negotiated lamp preference. */
+                const bool lamp_changed = operation == LIGHTING_APPLY_LAMP &&
+                    s_lighting.lamp != request[12];
+                if (lamp_changed) {
+                    s_lighting.lamp = request[12];
+                    s_activity = true;
+                }
+                const bool color_changed = operation >= LIGHTING_APPLY_COLOR &&
                     memcmp(&s_palette.caps_color, &color, sizeof(color)) != 0;
                 if (color_changed) {
                     s_palette.caps_color = color;
                     s_caps_color_changed = true;
                 }
-                if (policy_changed || color_changed)
+                if (policy_changed || color_changed || lamp_changed)
                     he36_settings_changed();
 #endif
             }
@@ -1392,10 +1421,11 @@ int he36_led_config_process(const uint8_t request[HE36_LED_REPORT_SIZE],
         memcpy(response + 5, s_lighting.seconds_le, sizeof(s_lighting.seconds_le));
         response[10] = lighting_runtime(response + 9);
 #if HE36_COMPAT_STAGE >= 5
-        response[10] |= LIGHTING_COLOR_AVAILABLE;
+        response[10] |= LIGHTING_COLOR_AVAILABLE | LIGHTING_LAMP_AVAILABLE;
         response[11] = s_palette.caps_color.r;
         response[12] = s_palette.caps_color.g;
         response[13] = s_palette.caps_color.b;
+        response[14] = s_lighting.lamp;
 #endif
         return 1;
     }

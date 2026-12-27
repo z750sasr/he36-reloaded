@@ -59,6 +59,10 @@ static uint16_t s_prev_frame;
 static uint8_t s_boot_spent;   /* resets this power-up has spent, mirrored */
 static int s_started;
 static int s_suspended;
+#ifdef HE36_LIBHMK
+static bool s_lamp;
+static bool s_lamp_silent;
+#endif
 
 #ifdef HE36_USB_REMOTE_WAKEUP
 static he36_usb_power_t s_power;
@@ -281,6 +285,9 @@ void he36_usb_session_begin(uint8_t boot_reboots)
     uint16_t frame = he36_usbhs_frame();
 
     he36_usb_watch_init(&s_watch);
+#ifdef HE36_LIBHMK
+    s_lamp_silent = false;
+#endif
     s_watch.last_frame = frame;
     he36_usb_boot_init(&s_boot, he36_millis(), boot_reboots);
     s_prev_frame = frame;
@@ -295,6 +302,29 @@ void he36_usb_session_begin(uint8_t boot_reboots)
     s_stats.boot_rebuilds = 0u;
     s_started = 1;
 }
+
+#ifdef HE36_LIBHMK
+bool he36_usb_session_lamp_silent(void)
+{
+    return s_lamp_silent;
+}
+
+void he36_usb_session_set_lamp(bool enabled)
+{
+    if (s_lamp == enabled)
+        return;
+    s_lamp = enabled;
+    s_lamp_silent = false;
+    if (s_started && !enabled) {
+        /* Do not charge time on a power-only lead against recovery deadlines. */
+        s_watch.dead = 0u;
+        s_watch.attempts = 0u;
+        s_watch.gave_up = 0u;
+        if (!s_watch.saw_frames)
+            he36_usb_boot_init(&s_boot, he36_millis(), s_boot_spent);
+    }
+}
+#endif
 
 void he36_usb_session_poll(void)
 {
@@ -322,9 +352,29 @@ void he36_usb_session_poll(void)
         s_suspended = 0;
 #endif
 
-    /* The watcher is stepped unconditionally: it owns the frame statistics and
-     * the "a host once talked to us" latch, and it answers NONE until that
-     * latch is set, which is exactly the window the bring-up ladder fills. */
+#ifdef HE36_LIBHMK
+    /* No SOFs are expected on a lamp supply. A cold detach stalls rendering
+     * for two seconds and a chip reset restarts the idle timeout. Leave the
+     * pull-up asserted for a late host. A failed PHY clock still requires
+     * the normal recovery ladder. Real suspend and wake retain their policy. */
+    if (s_lamp && !traffic && !s_suspended && !(g_he36_mailbox.clock_flags & 8u)) {
+        if (s_watch.saw_frames) {
+            if (!s_watch.dead) {
+                s_watch.dead = 1u;
+                s_watch.dead_since_ms = now;
+            } else if (now - s_watch.dead_since_ms >= HE36_USB_WATCH_DEAD_MS) {
+                /* Mount can outlive the PC. Hide stale host indicators only
+                 * after a true gap, never in the interval between SOFs. */
+                s_lamp_silent = true;
+                /* A new host gets a fresh enumeration window. */
+                s_watch.enum_waiting = 0u;
+            }
+        }
+        return;
+    }
+    s_lamp_silent = false;
+#endif
+    /* Every frame still drives the stuck-enumeration and late-host checks. */
     action = he36_usb_watch_step(&s_watch, now, frame, s_suspended, mounted);
 
     if (s_watch.saw_frames == 0u) {

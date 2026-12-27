@@ -22,6 +22,40 @@ const { keyboardConfigSchema } = await load("keyboard/config")
 const { getProfilesKeycodes } = await load("keycodes/profiles")
 const { setKeymap } = await load("libhmk/commands/keymap")
 
+test("bedside lamp uses the advertised policy extension and preserves old firmware", async () => {
+  const reply = new Uint8Array(63)
+  reply[1] = 1
+  reply[9] = 0x10
+  reply.set([4, 7, 12], 10)
+  let sent
+  const device = {
+    async sendCommand({ command, payload }) {
+      assert.equal(command, cmd.HE36_LIGHTING_POLICY)
+      sent = payload
+      return new DataView(reply.buffer)
+    },
+  }
+  const policy = () => led.he36LightingPolicy(device)
+  const old = await policy()
+  assert.equal(old.bedsideLamp, undefined)
+  await led.he36LightingPolicy(device, old)
+  assert.equal(sent[0], 2)
+  reply[9] |= 0x20
+  assert.equal((await policy()).bedsideLamp, false)
+  const edit = {
+    ...old,
+    bedsideLamp: true,
+    blankBoth: true,
+    timeoutSeconds: 3600,
+  }
+  await assert.rejects(led.he36LightingPolicy(device, edit), /did not apply/)
+  reply[13] = 1
+  assert.equal((await led.he36LightingPolicy(device, edit)).bedsideLamp, true)
+  assert.deepEqual(sent, [3, 1, 0, 1, 16, 14, 0, 0, 4, 7, 12, 1])
+  reply[13] = 2
+  await assert.rejects(policy(), /Invalid bedside lamp/)
+})
+
 for (const numProfiles of [4, 5, 7]) {
   test(`HE36 with ${numProfiles} profiles uses only advertised slots`, async () => {
     const keymap = Array.from({ length: 3 }, () => Array(36).fill(2))

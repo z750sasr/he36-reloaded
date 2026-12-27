@@ -70,6 +70,7 @@ export async function he36RgbBrightness(
 export type HE36LightingPreferences = {
   capsIndicator: boolean
   capsColor?: RGB
+  bedsideLamp?: boolean
   timeoutSeconds: number
   blankBoth: boolean
 }
@@ -86,6 +87,9 @@ export async function he36LightingPolicy(
   if (!Number.isInteger(seconds) || seconds < 0 || seconds > 86400)
     throw new RangeError("Enter a timeout from 0 to 86400 seconds.")
   const color = change?.capsColor
+  const lamp = change?.bedsideLamp
+  if (lamp !== undefined && (!color || typeof lamp !== "boolean"))
+    throw new RangeError("Invalid bedside lamp settings.")
   if (
     color &&
     color.some(
@@ -96,12 +100,13 @@ export async function he36LightingPolicy(
     throw new RangeError("Invalid Caps Lock indicator color.")
   const payload = change
     ? [
-        color ? 2 : 1,
+        lamp !== undefined ? 3 : color ? 2 : 1,
         1,
         Number(change.capsIndicator),
         Number(change.blankBoth),
         ...[0, 8, 16, 24].map((shift) => (seconds >>> shift) & 0xff),
         ...(color ?? []),
+        ...(lamp !== undefined ? [Number(lamp)] : []),
       ]
     : [0, 1]
   const response = await commander.sendCommand({
@@ -126,8 +131,14 @@ export async function he36LightingPolicy(
       : undefined
   if (capsColor?.some((value) => value > HE36_LED_CHANNEL_CAP))
     throw new Error("Invalid Caps Lock indicator color response.")
+  const lampValue = runtime & 0x20 ? response.getUint8(13) : undefined
+  if (lampValue !== undefined && (lampValue > 1 || !capsColor))
+    throw new Error("Invalid bedside lamp response.")
+  if (lamp !== undefined && lampValue !== Number(lamp))
+    throw new Error("The keyboard did not apply the bedside lamp setting.")
   return {
     capsIndicator: !!(flags & 1),
+    bedsideLamp: lampValue === undefined ? undefined : lampValue === 1,
     capsColor,
     blankBoth: zone === 1,
     timeoutSeconds,

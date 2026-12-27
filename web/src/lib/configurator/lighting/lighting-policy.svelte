@@ -12,6 +12,7 @@
   const keyboard = keyboardContext.get()
   let policy = $state<HE36LightingPolicy>()
   let capsIndicator = $state(false)
+  let bedsideLamp = $state(false)
   let capsColor = $state("#ffffff")
   const deviceColor = $derived(he36DeviceColor(capsColor))
   let timeoutSeconds = $state<number>()
@@ -27,6 +28,8 @@
   const edited = $derived(
     policy &&
       (policy.capsIndicator !== capsIndicator ||
+        (policy.bedsideLamp !== undefined &&
+          policy.bedsideLamp !== bedsideLamp) ||
         policy.capsColor?.some(
           (value, index) => deviceColor[index] !== value,
         ) ||
@@ -44,6 +47,8 @@
         apply && timeoutSeconds !== undefined
           ? {
               capsIndicator,
+              bedsideLamp:
+                policy?.bedsideLamp === undefined ? undefined : bedsideLamp,
               capsColor: policy?.capsColor ? deviceColor : undefined,
               timeoutSeconds,
               blankBoth,
@@ -52,6 +57,7 @@
       )
       if (apply || !edited) {
         capsIndicator = next.capsIndicator
+        bedsideLamp = next.bedsideLamp ?? false
         capsColor = next.capsColor ? he36ColorHex(next.capsColor) : "#ffffff"
         timeoutSeconds = next.timeoutSeconds
         blankBoth = next.blankBoth
@@ -72,6 +78,24 @@
 <section class="workspace-panel grid gap-3 p-4">
   <h3 class="text-base font-semibold">Lighting behavior</h3>
   {#if policy}
+    {#if policy.bedsideLamp !== undefined}
+      <div class="grid gap-1">
+        <label class="flex items-center gap-2 text-sm font-medium">
+          <input
+            type="checkbox"
+            bind:checked={bedsideLamp}
+            disabled={busy}
+            aria-describedby="lamp-hint"
+          />
+          Bedside lamp
+        </label>
+        <p id="lamp-hint" class="text-sm text-muted-foreground">
+          Keep both lighting effects running on 5 V power when the PC sleeps or
+          shuts down. Use a port or charger that can power the LEDs in standby.
+          The inactivity timeout below still applies.
+        </p>
+      </div>
+    {/if}
     <label class="flex items-center gap-2 text-sm">
       <input type="checkbox" bind:checked={capsIndicator} disabled={busy} />
       Caps Lock indicator
@@ -114,6 +138,9 @@
     </div>
     <p id="lighting-timeout-hint" class="text-sm text-muted-foreground">
       0 disables the inactivity timeout.
+      {#if bedsideLamp && timeoutSeconds && !blankBoth}
+        The lightbar will stay on after the keyboard LEDs turn off.
+      {/if}
     </p>
     <p class="text-sm text-muted-foreground">
       Host Caps Lock {policy.hostCaps === null
