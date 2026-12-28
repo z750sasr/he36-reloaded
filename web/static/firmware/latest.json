@@ -1,7 +1,7 @@
 {
-  "version": "1.0.3",
-  "filename": "he36-1.0.3.bin",
-  "size": 94636,
-  "sha256": "23b37b9fa099f424ee098814545228884c73da28f08c11a0eb957aed6d28d213",
+  "version": "1.0.4",
+  "filename": "he36-1.0.4.bin",
+  "size": 94656,
+  "sha256": "2f0e914d083ade14bd15aa3fa87c221e2b94228e846f086e6bfa4e1300424039",
   "experimental": "early-bank-8us"
 }
