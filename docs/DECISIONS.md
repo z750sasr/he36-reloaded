@@ -1781,3 +1781,14 @@ Use the reserved lighting policy byte for the preference. Old records read
 as off. Before downgrading to 1.0.2, turn off Bedside lamp and save. That
 reader restores the default lighting policy in RAM if the byte is nonzero.
 The journal layout, keymaps and calibration format are unchanged.
+
+## D-059 - Fixed release margin for ordinary keys
+
+Use the AE64 Pro v0.19.5 normal scanner's separate hold threshold as a
+reference (everglide-ae64-pro-webdriver 686aae693c503704b12aebee255e1932163ef8c8,
+application offsets +835e and +86c4). HE36 represents 4 mm with 255 steps.
+One step (about 0.0157 mm) is the nearest representable margin to 0.010 mm.
+Keep the existing press threshold and lower it by one only while held,
+provided the threshold stays above zero. A larger reversal can still
+retrigger immediately. No timed lockout, change to Rapid Trigger, DKS
+override or persistent setting is needed for this trial.

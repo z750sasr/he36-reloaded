@@ -859,6 +859,56 @@ static void test_macro_faults_and_limits(void)
     puts("One-shot macro ownership, timer wrap, malformed chains and retrigger checks passed");
 }
 
+static void test_fixed_actuation(void)
+{
+    begin_case();
+    const unsigned g = 18;
+    eeconfig_profile_t *profile = &config.profiles[0];
+    profile->keymap[0][g] = KC_G;
+    profile->actuation_map[g] = (actuation_t){.actuation_point = 128};
+    calibrating = true;
+    matrix_init();
+    calibrating = false;
+
+    /* Approach 2 mm, then replay the one-count G chatter through EMA and HID. */
+    raw[g] = 1252;
+    for (unsigned i = 0; i < 90; ++i) {
+        matrix_scan_bank(g, 1);
+        run();
+    }
+    assert(key_matrix[g].distance == 127 && !has_key(KC_G));
+    const unsigned before = keyboard_packets;
+    const uint16_t adc[] = {1253, 1245, 1253, 1245, 1221, 1274, 1000};
+    const uint8_t distance[] = {128, 127, 128, 127, 126, 128, 117};
+    const unsigned edges[] = {1, 1, 1, 1, 2, 3, 4};
+    for (unsigned i = 0; i < sizeof(adc) / sizeof(adc[0]); ++i) {
+        raw[g] = adc[i];
+        matrix_scan_bank(g, 1);
+        run();
+        assert(key_matrix[g].distance == distance[i]);
+        assert(has_key(KC_G) == (bool)(edges[i] & 1u));
+        assert(keyboard_packets == before + edges[i]);
+    }
+
+    /* A forced DKS override uses the original threshold. Even a one-count
+       actuation setting must release at rest. */
+    matrix_disable_rapid_trigger(g, true);
+    raw[g] = key_matrix[g].adc_filtered = 1246;
+    matrix_scan_bank(g, 1);
+    assert(key_matrix[g].is_pressed);
+    raw[g] = key_matrix[g].adc_filtered = 1245;
+    matrix_scan_bank(g, 1);
+    assert(!key_matrix[g].is_pressed);
+    matrix_disable_rapid_trigger(g, false);
+    profile->actuation_map[g].actuation_point = 1;
+    matrix_scan_bank(g, 1);
+    assert(key_matrix[g].is_pressed);
+    raw[g] = key_matrix[g].adc_filtered = 1000;
+    matrix_scan_bank(g, 1);
+    assert(!key_matrix[g].is_pressed);
+    puts("Fixed actuation G chatter, release and immediate re-press checks passed");
+}
+
 static void test_rapid_trigger(void)
 {
     begin_case();
@@ -1171,6 +1221,7 @@ int main(void)
     test_macro_one_shot();
     test_macro_and_other_timers();
     test_macro_faults_and_limits();
+    test_fixed_actuation();
     test_rapid_trigger();
     test_idle_and_rearm();
     test_advanced_idle();

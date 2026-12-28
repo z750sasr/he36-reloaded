@@ -1,5 +1,13 @@
 # Progress
 
+## 1.0.4 - Local fixed actuation trial
+
+Based on 1.0.3 with the same early bank selection and 8 us minimum settle.
+The synthetic G test in tests/test_input_ownership.c failed on the old
+matrix and passed with the new release rule. It exercises filtered travel
+128 to 127 and back, release at 126, an immediate new press and return to
+rest. Actual G chatter, scan rate and gameplay remain untested on hardware.
+
 ## 1.0.3 - Local bedside lamp candidate
 
 Based on the 1.0.2 early-bank build. The saved lamp option keeps effects

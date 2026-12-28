@@ -3430,7 +3430,7 @@ index 16c07ba..5a4c1e4 100644
  
    return 0;
 diff --git a/src/matrix.c b/src/matrix.c
-index 6d4d823..8230116 100644
+index 6d4d823..291c23f 100644
 --- a/src/matrix.c
 +++ b/src/matrix.c
 @@ -14,11 +14,34 @@
@@ -3600,15 +3600,28 @@ index 6d4d823..8230116 100644
          key_matrix[i].adc_bottom_out_value + MATRIX_CALIBRATION_EPSILON)
        // Only update the bottom-out value if the new value is larger and the
        // difference is at least the calibration epsilon.
-@@ -111,6 +215,7 @@ void matrix_scan(void) {
+@@ -111,11 +215,17 @@ void matrix_scan(void) {
      key_matrix[i].distance =
          adc_to_distance(new_adc_filtered, key_matrix[i].adc_rest_value,
                          key_matrix[i].adc_bottom_out_value);
 +#endif
  
-     if (bitmap_get(rapid_trigger_disabled, i) | (actuation->rt_down == 0)) {
+-    if (bitmap_get(rapid_trigger_disabled, i) | (actuation->rt_down == 0)) {
++    const bool forced_fixed = bitmap_get(rapid_trigger_disabled, i);
++    if (forced_fixed || actuation->rt_down == 0) {
        key_matrix[i].key_dir = KEY_DIR_INACTIVE;
-@@ -169,9 +274,40 @@ void matrix_scan(void) {
+-      key_matrix[i].is_pressed =
+-          (key_matrix[i].distance >= actuation->actuation_point);
++      // One travel count is the nearest HE36 equivalent of a 10 um margin.
++      // Keep DKS overrides exact and always allow release at rest.
++      uint8_t threshold = actuation->actuation_point;
++      if (was_pressed && !forced_fixed && threshold > 1)
++        --threshold;
++      key_matrix[i].is_pressed = key_matrix[i].distance >= threshold;
+     } else {
+       const uint8_t reset_point =
+           actuation->continuous ? 0 : actuation->actuation_point;
+@@ -169,9 +279,40 @@ void matrix_scan(void) {
          break;
        }
      }
